@@ -183,10 +183,208 @@ def _img_stats(arr):
     }
 
 
+def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, lora_path,
+              lora_weight, border_width, grid_n, t_start):
+    """Render a grid_n x grid_n block of z<zoom> tiles per input kind by growing the map
+    outward with aligned, already-generated neighbours as context (the isometric app recipe),
+    so adjacent rendered tiles have no seam. Each cell uses the quadrant infill template with
+    the raw tile outlined in red; context quadrants are the generated neighbours where they
+    exist (else the R2 isometric layer tile, which only happens on the outer edge / seed)."""
+    import io
+    import time
+
+    import numpy as np
+    import torch
+    from PIL import Image, ImageDraw
+    from diffusers import QwenImage21Pipeline
+
+    sys.path.insert(0, "/root")
+    from pmtiles_r2 import R2Pmtiles
+
+    TILE = 512
+    half = grid_n // 2
+    xs = list(range(cx - half, cx + half + 1))
+    ys = list(range(cy - half, cy + half + 1))
+    report["mode"] = "grid"
+    report["grid"] = int(grid_n)
+    report["grid_bounds"] = {"x": [xs[0], xs[-1]], "y": [ys[0], ys[-1]]}
+    report["context_key"] = iso_key
+    report["include_base"] = False
+    prompt = DEFAULT_PROMPT_INFILL
+    report["prompt"] = prompt
+
+    raws: dict = {}
+    for kind in KINDS:
+        key = f"data/{city}-2d/{city}-{kind}.pmtiles"
+        t0 = time.time()
+        arc = R2Pmtiles(s3, bucket, key)
+        d: dict = {}
+        missing: list = []
+        for y in ys:
+            for x in xs:
+                b = arc.get_tile(zoom, x, y)
+                if b is None:
+                    missing.append([zoom, x, y])
+                    continue
+                im = Image.open(io.BytesIO(b)).convert("RGB")
+                if im.size != (TILE, TILE):
+                    im = im.resize((TILE, TILE), Image.LANCZOS)
+                d[(x, y)] = im
+        if missing:
+            raise RuntimeError(f"{key}: missing {len(missing)} z{zoom} raw tiles in grid, e.g. {missing[:4]}")
+        raws[kind] = d
+        report.setdefault("inputs", {})[kind] = {
+            "key": key, "tiles": len(d), "fetch_s": round(time.time() - t0, 1),
+            "x": [xs[0], xs[-1]], "y": [ys[0], ys[-1]],
+        }
+        print(f"[qwenrender] grid raw {kind}: {len(d)} tiles z{zoom} x{xs[0]}..{xs[-1]} y{ys[0]}..{ys[-1]} in {time.time() - t0:.1f}s", flush=True)
+
+    iso = R2Pmtiles(s3, bucket, iso_key)
+    iso_cache: dict = {}
+    iso_missing: list = []
+
+    def iso_tile(x, y):
+        if (x, y) not in iso_cache:
+            b = iso.get_tile(zoom, x, y)
+            if b is None:
+                iso_missing.append([zoom, x, y])
+                iso_cache[(x, y)] = Image.new("RGB", (TILE, TILE), (24, 24, 24))
+            else:
+                im = Image.open(io.BytesIO(b)).convert("RGB")
+                iso_cache[(x, y)] = im if im.size == (TILE, TILE) else im.resize((TILE, TILE), Image.LANCZOS)
+        return iso_cache[(x, y)]
+
+    t0 = time.time()
+    pipe = QwenImage21Pipeline.from_pretrained(MODEL, dtype=torch.bfloat16)
+    pipe.set_progress_bar_config(disable=True)
+    pipe.to("cuda")
+    report["pipe_load_s"] = round(time.time() - t0, 1)
+    torch.cuda.reset_peak_memory_stats()
+    pipe.load_lora_weights(lora_path, adapter_name="isometric")
+    pipe.set_adapters(["isometric"], adapter_weights=[float(lora_weight)])
+    print(f"[qwenrender] grid {grid_n}x{grid_n}: pipeline+LoRA loaded in {report['pipe_load_s']}s", flush=True)
+
+    def png(im):
+        bio = io.BytesIO()
+        im.save(bio, format="PNG")
+        return bio.getvalue()
+
+    def seam_metrics(a, n, T=TILE):
+        gw = gh = n
+        bd = []
+        for i in range(1, gw):
+            idx = i * T
+            bd.append(float(np.abs(a[:, idx] - a[:, idx - 1]).mean()))
+        for j in range(1, gh):
+            idx = j * T
+            bd.append(float(np.abs(a[idx] - a[idx - 1]).mean()))
+        vals = []
+        for j in range(gh):
+            for i in range(gw):
+                cell = a[j * T:(j + 1) * T, i * T:(i + 1) * T]
+                vals.append(float(np.abs(np.diff(cell, axis=1)).mean()))
+                vals.append(float(np.abs(np.diff(cell, axis=0)).mean()))
+        inner = float(np.mean(vals))
+        b = float(np.mean(bd))
+        return round(b, 2), round(inner, 2), round(b / max(inner, 1e-6), 3)
+
+    files_small: dict = {}
+    files_all: dict = {}
+    report["grid_cells"] = {}
+    for kind in KINDS:
+        gen_tiles: dict = {}
+        cells: list = []
+        t_kind = time.time()
+        n = 0
+        total = grid_n * grid_n
+        for y in ys:
+            for x in xs:
+                n += 1
+                best_q, best_ctx = 3, -1
+                for q in (3, 2, 1, 0):
+                    ox = x - (1 if q in (1, 3) else 0)
+                    oy = y - (1 if q in (2, 3) else 0)
+                    ctx_cells = [(ox, oy), (ox + 1, oy), (ox, oy + 1), (ox + 1, oy + 1)]
+                    cnt = sum(1 for i, c in enumerate(ctx_cells) if i != q and c in gen_tiles)
+                    if cnt > best_ctx:
+                        best_q, best_ctx = q, cnt
+                q = best_q
+                ox = x - (1 if q in (1, 3) else 0)
+                oy = y - (1 if q in (2, 3) else 0)
+                template = Image.new("RGB", (2 * TILE, 2 * TILE), (24, 24, 24))
+                for i, (qx, qy) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
+                    c = (ox + qx, oy + qy)
+                    im = raws[kind][(x, y)] if i == q else (gen_tiles.get(c) or iso_tile(*c))
+                    template.paste(im, (qx * TILE, qy * TILE))
+                qx0 = (q % 2) * TILE
+                qy0 = (q // 2) * TILE
+                template = _draw_border(template, border_width, box=(qx0, qy0, qx0 + TILE - 1, qy0 + TILE - 1))
+                out = pipe(
+                    prompt=prompt, image=template, num_inference_steps=steps,
+                    generator=torch.Generator("cuda").manual_seed(seed),
+                ).images[0]
+                out = out.convert("RGB") if out.mode != "RGB" else out
+                gen_tiles[(x, y)] = out.crop((qx0, qy0, qx0 + TILE, qy0 + TILE))
+                cells.append({"x": x, "y": y, "q": q, "ctx_real": best_ctx})
+                if n % grid_n == 0 or n == total:
+                    print(f"[qwenrender] grid {kind} {n}/{total} row_y={y} last_q={q} real_ctx={best_ctx} elapsed={time.time() - t_kind:.0f}s", flush=True)
+
+        big = Image.new("RGB", (grid_n * TILE, grid_n * TILE), (24, 24, 24))
+        raw_big = Image.new("RGB", (grid_n * TILE, grid_n * TILE), (24, 24, 24))
+        for j, y in enumerate(ys):
+            for i, x in enumerate(xs):
+                big.paste(gen_tiles[(x, y)], (i * TILE, j * TILE))
+                raw_big.paste(raws[kind][(x, y)], (i * TILE, j * TILE))
+        arr = np.asarray(big, dtype=np.float32)
+        seam_b, inner_b, seam_r = seam_metrics(arr, grid_n)
+        del arr
+        big_small = big.resize((1024, 1024), Image.LANCZOS)
+        raw_small = raw_big.resize((1024, 1024), Image.LANCZOS)
+        full_name = f"{kind}__grid{grid_n}x{grid_n}.png"
+        ov_name = f"{kind}__grid{grid_n}x{grid_n}_overview.png"
+        raw_name = f"{kind}__grid{grid_n}x{grid_n}_raw_overview.png"
+        files_all[full_name] = png(big)
+        files_all[ov_name] = png(big_small)
+        files_all[raw_name] = png(raw_small)
+        files_small[ov_name] = files_all[ov_name]
+        files_small[raw_name] = files_all[raw_name]
+        report["grid_cells"][kind] = {
+            "count": len(cells),
+            "time_s": round(time.time() - t_kind, 1),
+            "real_ctx_counts": {str(k): sum(1 for c in cells if c["ctx_real"] == k) for k in (0, 1, 2, 3)},
+            "quadrants_used": {str(q): sum(1 for c in cells if c["q"] == q) for q in (0, 1, 2, 3)},
+            "seam_boundary_diff": seam_b,
+            "interior_adjacent_diff": inner_b,
+            "seam_ratio": seam_r,
+            "full_png": full_name,
+            "full_png_bytes": len(files_all[full_name]),
+            "full_px": [grid_n * TILE, grid_n * TILE],
+            "overview": ov_name,
+            "raw_overview": raw_name,
+        }
+        print(f"[qwenrender] grid {kind} done in {report['grid_cells'][kind]['time_s']}s "
+              f"seam={seam_b} vs interior={inner_b} ratio={seam_r} full_bytes={files_all[full_name].__len__()}", flush=True)
+
+    ov = 1024
+    sheet = Image.new("RGB", (2 * ov, 2 * (ov + 28)), (24, 24, 24))
+    dr = ImageDraw.Draw(sheet)
+    for r_i, kind in enumerate(KINDS):
+        for c_i, suffix in enumerate(("raw_overview", "overview")):
+            name = f"{kind}__grid{grid_n}x{grid_n}_{suffix}.png"
+            dr.text((c_i * ov + 8, r_i * (ov + 28) + 6), f"{kind} | {suffix.replace('_', ' ')}", fill=(240, 240, 240))
+            sheet.paste(Image.open(io.BytesIO(files_small[name])), (c_i * ov, r_i * (ov + 28) + 28))
+    cmp_name = f"grid{grid_n}x{grid_n}_compare.png"
+    files_small[cmp_name] = png(sheet)
+    files_all[cmp_name] = files_small[cmp_name]
+    report["grid_cells"]["iso_fallback_missing"] = len(iso_missing)
+    report["peak_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 1)
+    return files_small, files_all
+
+
 @app.function(
     image=image,
     gpu=GPU,
-    timeout=1800,
+    timeout=7200,
     secrets=[modal.Secret.from_name("r2-globe")],
     volumes={"/cache": cache_vol, OUT_VOL: out_vol},
 )
@@ -214,6 +412,7 @@ def render_compare(
     desat: float = 0.0,
     noise: float = 0.0,
     gamma_crush: float = 0.0,
+    grid: int = 0,
 ):
     report: dict = {"app": APP_NAME, "run_id": run_id, "city": city, "lat": lat, "lon": lon,
                     "zoom": zoom, "radius": radius, "tile_size": tile_size, "size": size,
@@ -221,7 +420,7 @@ def render_compare(
                     "lora_path": lora_path, "lora_weight": float(lora_weight),
                     "template": template, "quadrant": int(quadrant),
                     "border_width": int(border_width), "desat": float(desat), "noise": float(noise),
-                    "gamma_crush": float(gamma_crush)}
+                    "gamma_crush": float(gamma_crush), "grid": int(grid)}
     files: dict[str, bytes] = {}
     t_start = time.time()
     try:
@@ -256,6 +455,45 @@ def render_compare(
         s3 = _r2_client()
         cx, cy = lonlat_to_tile(lon, lat, zoom)
         report["center_tile"] = [cx, cy]
+        grid_n = int(grid or 0)
+        if grid_n:
+            if grid_n < 3 or grid_n % 2 == 0:
+                raise ValueError(f"grid must be an odd number >= 3, got {grid_n}")
+            iso_key = context_key or f"data/{city}-2d/{city}-isometric.pmtiles"
+            files_small, files_all = _run_grid(
+                s3=s3, bucket=bucket, report=report, cx=cx, cy=cy, zoom=zoom, city=city,
+                iso_key=iso_key, steps=steps, seed=seed, lora_path=lora_path,
+                lora_weight=lora_weight, border_width=border_width, grid_n=grid_n,
+                t_start=t_start)
+            prefix = f"qwenrender/{city}/{run_id}"
+            if upload:
+                uploaded = []
+                try:
+                    for name, data in files_all.items():
+                        s3.put_object(Bucket=bucket, Key=f"{prefix}/{name}", Body=data, ContentType="image/png")
+                        uploaded.append(f"{prefix}/{name}")
+                    report["r2_uploaded"] = uploaded
+                except Exception as exc:  # noqa: BLE001
+                    report["r2_error"] = f"{type(exc).__name__}: {exc}"[:500]
+            report["r2_prefix"] = f"s3://{bucket}/{prefix}/"
+            out_dir = Path(OUT_VOL) / "qwenrender" / run_id
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for name, data in files_all.items():
+                (out_dir / name).write_bytes(data)
+            report["volume_dir"] = str(out_dir)
+            report["render_s"] = round(time.time() - t_start, 1)
+            report["status"] = "done"
+            report_bytes = json.dumps(report, indent=2).encode("utf-8")
+            (out_dir / "report.json").write_bytes(report_bytes)
+            out_vol.commit()
+            if upload:
+                try:
+                    s3.put_object(Bucket=bucket, Key=f"{prefix}/report.json", Body=report_bytes,
+                                  ContentType="application/json")
+                    report.setdefault("r2_uploaded", []).append(f"{prefix}/report.json")
+                except Exception as exc:  # noqa: BLE001
+                    report["r2_error"] = f"{type(exc).__name__}: {exc}"[:500]
+            return {"report": report, "files": files_small}
         raw_inputs: dict = {}     # 1024 stitched raw input (display / stats)
         raw_tiles: dict = {}      # native z<zoom> tile (quadrant template)
         model_inputs: dict = {}   # what the model actually sees
@@ -513,19 +751,20 @@ def main(
     desat: float = 0.0,
     noise: float = 0.0,
     gamma_crush: float = 0.0,
+    grid: int = 0,
 ):
     if not run_id:
         run_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + f"-{city}"
     print(f"[qwenrender] launching run {run_id}: city={city} lat={lat} lon={lon} zoom={zoom} "
           f"radius={radius} steps={steps} seed={seed} template={template} quadrant={quadrant} "
           f"border={border_width} desat={desat} noise={noise} gamma_crush={gamma_crush} "
-          f"include_base={include_base} upload={upload}", flush=True)
+          f"grid={grid} include_base={include_base} upload={upload}", flush=True)
     res = render_compare.remote(
         run_id=run_id, city=city, lat=lat, lon=lon, zoom=zoom, radius=radius, seed=seed,
         steps=steps, include_base=include_base, upload=upload, prompt=prompt,
         lora_path=lora_path or DEFAULT_LORA, lora_weight=lora_weight, template=template,
         quadrant=quadrant, context_key=context_key, border_width=border_width,
-        desat=desat, noise=noise, gamma_crush=gamma_crush,
+        desat=desat, noise=noise, gamma_crush=gamma_crush, grid=grid,
     )
     files = res.get("files", {}) if isinstance(res, dict) else {}
     report = res.get("report", res) if isinstance(res, dict) else {"error": str(res)}
@@ -537,9 +776,9 @@ def main(
     print(f"[qwenrender] wrote {len(files) + 1} files to {out_dir}", flush=True)
     brief = {k: report.get(k) for k in (
         "status", "error", "run_id", "city", "bucket", "template", "quadrant", "border_width",
-        "desat", "noise", "gamma_crush", "prompt", "lora_path", "lora_weight", "steps", "seed",
-        "center_tile", "pipe_load_s", "base_s", "lora_s", "peak_gb", "volume_dir", "r2_prefix",
-        "r2_uploaded", "r2_error", "render_s")}
+        "desat", "noise", "gamma_crush", "grid", "grid_bounds", "mode", "prompt", "lora_path",
+        "lora_weight", "steps", "seed", "center_tile", "pipe_load_s", "base_s", "lora_s",
+        "peak_gb", "volume_dir", "r2_prefix", "r2_uploaded", "r2_error", "render_s")}
     print("[qwenrender] summary:", json.dumps(brief)[:2500], flush=True)
     for kind in KINDS:
         m = (report.get("metrics") or {}).get(kind, {})

@@ -51,6 +51,26 @@ see "Verified result" at the end for the measured gap and the base-vs-LoRA compa
 Optional "Perfect Corruption" on the raw region (all templates): `--desat`, `--noise`,
 `--gamma-crush` (0..1, applied in that order exactly like `image_preprocessing.py`).
 
+## Grid mode (`--grid N`, e.g. 9 = 9×9 cells, both inputs)
+
+`--grid 9` (workflow input `grid=9`) renders an N×N block of z<zoom> tiles around the centre
+tile — 81 cells for 9×9 — for **both** proxyinput and whitebox, in place of the 15 single-tile
+comparison files. Cells are grown row-major from the centre block. For each cell the raw tile is
+pasted into whichever template quadrant leaves the most already-generated neighbours as context
+(mostly 3; the outer edge / seed cell falls back to the R2 isometric layer for the missing
+quadrants), outlined in red, and the generated quadrant is cropped as that cell's final tile.
+Because each new tile's context is the aligned final pixels of its neighbours, the block is
+internally seamless — unlike the single-tile template, whose context quadrants are a different
+scene.
+
+Outputs (R2 + volume; the overviews/compare are also returned to `out/<run_id>/` and the artifact):
+`<kind>__grid9x9.png` (4608×4608 full res; R2/volume only), `<kind>__grid9x9_overview.png`
+(1024²), `<kind>__grid9x9_raw_overview.png` (raw tiles, 1024²), `grid9x9_compare.png`
+(2×2: raw vs rendered, both inputs) and `report.json` (`grid_cells[kind]`: `seam_boundary_diff`,
+`interior_adjacent_diff`, `seam_ratio`, `real_ctx_counts`, `quadrants_used`, timings).
+Base (no-LoRA) rendering is skipped in grid mode. At 40 steps a 9×9 × 2 inputs runs ~20 min on
+one H100.
+
 ## What is in here
 
 | path | purpose |
@@ -125,6 +145,11 @@ python -m modal secret create r2-globe --force \
   it provides the pixel-art style/linework context, not a geographic match. For seam-perfect tiles
   the isometric app instead grows the map outward from already-generated (aligned) quadrants
   (`generation/infill_template.py`, `generation/automatic_generation.py`).
+- The visible seam in the single-tile outputs is the template's quadrant boundary (e.g. the lines
+  at x=512 / y=512 in the 1024 frame): the three context quadrants come from R2's isometric layer
+  at the same z/x/y index but a different scene/scale/orientation than the raw tile, so streets
+  and water do not continue across the boundary where the generated quadrant begins. `--grid`
+  removes it by using aligned, already-generated neighbours as the context quadrants.
 - `proxyinput` is a flat 2D map: the LoRA renders it as pixel-art street blocks with warm roof
   colours, but with little building height and colours muted compared with the context tiles.
   `whitebox` carries axonometric building geometry, so the LoRA renders isometric buildings with

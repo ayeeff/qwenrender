@@ -1,6 +1,6 @@
 name: qwenrender
 
-run-name: qwenrender ${{ inputs.city }} · ${{ inputs.template }} · ${{ inputs.steps }} steps · run ${{ github.run_number }}
+run-name: qwenrender ${{ inputs.city }} · ${{ inputs.grid != '0' && format('grid{0}', inputs.grid) || inputs.template }} · ${{ inputs.steps }} steps · run ${{ github.run_number }}
 
 on:
   workflow_dispatch:
@@ -41,6 +41,10 @@ on:
         description: "Tile block radius for template full/raw (1 = 3x3 = 1536px stitched, resized to 1024px)"
         type: string
         default: "1"
+      grid:
+        description: "Odd N >= 3: render an N x N block of z<zoom> tiles per input by iteratively infilling each tile with already-generated neighbours as context (9 = 81 cells x proxyinput+whitebox; ignores template/quadrant/include_base). 0 = single-tile comparison"
+        type: string
+        default: "0"
       seed:
         description: "Generation seed"
         type: string
@@ -96,7 +100,7 @@ concurrency:
 jobs:
   render:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -143,6 +147,7 @@ jobs:
           DESAT: ${{ inputs.desat }}
           NOISE: ${{ inputs.noise }}
           GAMMA_CRUSH: ${{ inputs.gamma_crush }}
+          GRID: ${{ inputs.grid }}
           INCLUDE_BASE: ${{ inputs.include_base }}
           UPLOAD_R2: ${{ inputs.upload_r2 }}
         run: |
@@ -158,7 +163,7 @@ jobs:
           fi
           LORA="/out/qwen-image-2.1-omni-v04-r32-1024/${LORA_CHECKPOINT}/pytorch_lora_weights.safetensors"
           python -m modal run render.py \
-            --city "$CITY" --template "$TEMPLATE" --quadrant "$QUADRANT" \
+            --city "$CITY" --template "$TEMPLATE" --quadrant "$QUADRANT" --grid "$GRID" \
             --lat "$LAT" --lon "$LON" --zoom "$ZOOM" --radius "$RADIUS" \
             --seed "$SEED" --steps "$STEPS" --lora-weight "$LORA_WEIGHT" --lora-path "$LORA" \
             --border-width "$BORDER_WIDTH" --desat "$DESAT" --noise "$NOISE" --gamma-crush "$GAMMA_CRUSH" \
@@ -168,7 +173,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qwenrender-${{ inputs.city }}-${{ inputs.template }}-${{ github.run_number }}
+          name: qwenrender-${{ inputs.city }}-${{ inputs.grid != '0' && format('grid{0}', inputs.grid) || inputs.template }}-${{ github.run_number }}
           path: out/
           if-no-files-found: error
           retention-days: 30
