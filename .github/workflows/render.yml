@@ -1,0 +1,130 @@
+name: qwenrender
+
+run-name: qwenrender ${{ inputs.city }} · ${{ inputs.steps }} steps · run ${{ github.run_number }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      city:
+        description: "City slug (R2 keys data/<city>-2d/<city>-{proxyinput,whitebox}.pmtiles)"
+        type: string
+        default: newyork
+      lat:
+        description: "Center latitude of the 3x3 z15 tile block"
+        type: string
+        default: "40.754004"
+      lon:
+        description: "Center longitude of the 3x3 z15 tile block"
+        type: string
+        default: "-73.9709473"
+      zoom:
+        description: "PMTiles zoom level"
+        type: string
+        default: "15"
+      radius:
+        description: "Tile block radius (1 = 3x3 = 1536px stitched, resized to 1024px)"
+        type: string
+        default: "1"
+      seed:
+        description: "Generation seed"
+        type: string
+        default: "42"
+      steps:
+        description: "Inference steps"
+        type: string
+        default: "40"
+      lora_checkpoint:
+        description: "Checkpoint folder on the qwen-lora-out volume"
+        type: string
+        default: checkpoint-435
+      lora_weight:
+        description: "LoRA adapter weight"
+        type: string
+        default: "1.0"
+      prompt:
+        description: "Override prompt (empty = training prompt)"
+        type: string
+        default: ""
+      include_base:
+        description: "Also render the base model without LoRA"
+        type: boolean
+        default: true
+      upload_r2:
+        description: "Upload outputs to R2 globe/qwenrender/<city>/<run_id>/"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qwenrender-${{ inputs.city }}
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Modal client
+        run: pip install "modal>=1.0"
+
+      - name: Configure Modal secret r2-globe
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          python -m modal secret create r2-globe --force \
+            R2_ACCOUNT_ID="$R2_ACCOUNT_ID" \
+            R2_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+            R2_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+            R2_BUCKET=globe
+
+      - name: Render isometric comparison
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          CITY: ${{ inputs.city }}
+          LAT: ${{ inputs.lat }}
+          LON: ${{ inputs.lon }}
+          ZOOM: ${{ inputs.zoom }}
+          RADIUS: ${{ inputs.radius }}
+          SEED: ${{ inputs.seed }}
+          STEPS: ${{ inputs.steps }}
+          LORA_CHECKPOINT: ${{ inputs.lora_checkpoint }}
+          LORA_WEIGHT: ${{ inputs.lora_weight }}
+          PROMPT_INPUT: ${{ inputs.prompt }}
+          INCLUDE_BASE: ${{ inputs.include_base }}
+          UPLOAD_R2: ${{ inputs.upload_r2 }}
+        run: |
+          set -euo pipefail
+          EXTRA=()
+          case "$INCLUDE_BASE" in true|True|1) EXTRA+=(--include-base) ;; *) EXTRA+=(--no-include-base) ;; esac
+          case "$UPLOAD_R2" in true|True|1) EXTRA+=(--upload) ;; *) EXTRA+=(--no-upload) ;; esac
+          if [ -n "$(printf '%s' "$PROMPT_INPUT" | tr -d '[:space:]')" ]; then
+            EXTRA+=(--prompt "$PROMPT_INPUT")
+          fi
+          LORA="/out/qwen-image-2.1-omni-v04-r32-1024/${LORA_CHECKPOINT}/pytorch_lora_weights.safetensors"
+          python -m modal run render.py \
+            --city "$CITY" --lat "$LAT" --lon "$LON" --zoom "$ZOOM" --radius "$RADIUS" \
+            --seed "$SEED" --steps "$STEPS" --lora-weight "$LORA_WEIGHT" --lora-path "$LORA" \
+            "${EXTRA[@]}"
+
+      - name: Upload render outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwenrender-${{ inputs.city }}-${{ github.run_number }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 30

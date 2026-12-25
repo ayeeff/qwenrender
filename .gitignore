@@ -1,0 +1,10 @@
+out/
+__pycache__/
+*.pyc
+.env
+*.env
+*.safetensors
+node_modules/
+full_train_results/
+train_smoke_results/
+results/
