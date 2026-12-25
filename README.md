@@ -75,6 +75,24 @@ prompt+vision encode, VAE encode/decode) ≈ 1.45 s plus ≈ 0.15 s per denoisin
 isometric app config uses 14 steps for the omni models (`app_config.json`), ≈ 3.6 s/cell
 (~10 min for the full grid).
 
+### Grid results (9×9, both inputs)
+
+| run | commit | steps | run_id | render_s | s/cell | proxy seam ratio | whitebox seam ratio |
+|---|---|---|---|---|---|---|---|
+| 3 | `7e00402` | 40 | `20261225-190304-newyork` | 1324.5 | 7.5 | 1.237 | 1.496 |
+| 4 | `68a35b3` | 14 | `20261225-192935-newyork` | 600.5 | 3.0 | 1.114 | 1.266 |
+
+`seam ratio` = mean adjacent-pixel diff across the 16 cell boundaries / mean adjacent-pixel diff
+inside cells (1.0 = no seam). R2 `s3://globe/qwenrender/newyork/<run_id>/` = 8 objects: full
+4608×4608 maps (40–42 MB), 1024² overviews, raw overviews, `grid9x9_compare.png`, `report.json`.
+Run 3 chose the template quadrant by max generated neighbours, which put iso context on the right
+side of column 0 and produced a visible seam there (col0/col1 vertical diff 37.6 proxy / 44.4
+whitebox vs interior 15.4/15.8); run 4 always infills the BR quadrant, moving iso fallback to the
+outer top/left edge (col0/col1 diff 10.9 / 12.5). Residual whitebox row seams are inherited from
+the raw whitebox PMTiles: for column x=9650, y=12311..12319 the raw tile boundary diffs alternate
+50.2 / 8.5 / 52.9 / 18.7 / 56.9 / 23.2 / 59.7 / 23.2 against an interior row diff of 22.2
+(proxyinput raw: 20.6–32.9 against 20.9).
+
 ## What is in here
 
 | path | purpose |
