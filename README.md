@@ -124,6 +124,27 @@ python -m modal secret create r2-globe --force \
   it provides the pixel-art style/linework context, not a geographic match. For seam-perfect tiles
   the isometric app instead grows the map outward from already-generated (aligned) quadrants
   (`generation/infill_template.py`, `generation/automatic_generation.py`).
-- `proxyinput` is a flat 2D map, so even with context the LoRA renders it as pixel-art *map*
-  linework; `whitebox` carries axonometric building geometry, so the LoRA renders dense pixel-art
-  isometric buildings (kept in the gray palette of the whitebox).
+- `proxyinput` is a flat 2D map: the LoRA renders it as a dense pixel-art neighbourhood with
+  warm, varied roof colours, streets and trees (closest to the image2 palette, but little real
+  building height). `whitebox` carries axonometric building geometry, so the LoRA renders
+  detailed isometric buildings with facades, green parks and the river/bridges still in place
+  (kept in the whitebox's muted gray palette).
+
+## Verified result (workflow run 2, commit `adf926a`)
+
+CI run 2 (`qwenrender newyork · quadrant · 40 steps · run 2`, run id `20261225-144106-newyork`,
+R2 `s3://globe/qwenrender/newyork/20261225-144106-newyork/`, artifact
+`qwenrender-newyork-quadrant-2`) succeeded with `template=quadrant`, `quadrant=3` (BR),
+`steps=40`, `seed=42`, LoRA `checkpoint-435` weight 1.0, infill prompt. Center tile z15/9650/12315;
+all 4 context isometric tiles found; `render_s=93.2`. The rendered quadrant is no longer a copy of
+the raw tile:
+
+| input | `changed_frac_vs_raw_tile` | `mae_vs_raw_tile` | `mae_vs_base_quadrant` | `lora_quadrant` edge_str / colors_q4 |
+|---|---|---|---|---|
+| proxyinput | 48.4 % | 16.20 | 48.14 | 21.81 / 530 |
+| whitebox | 52.0 % | 26.79 | 39.88 | 20.83 / 688 |
+
+Compare run 1 (unbordered whole image, no context): LoRA changed only 34.5 % / 29.4 % of pixels
+(MAE vs input 11.1 / 11.2, saturation basically unchanged), which is why the LoRA looked like it
+"barely rendered anything". With the training template it restyles half the outlined quadrant
+into detailed pixel art and the red border is fully removed (`red_frac` 0.0156 → 0).
