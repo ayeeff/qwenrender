@@ -34,10 +34,11 @@ The LoRA (omni_v04, r32/1024, ckpt-435) is not a generic style-transfer adapter.
 
 The first version of `render.py` passed a plain 1024×1024 R2 image with **no red outline and no
 pixel-art context**. The LoRA therefore saw no "outlined section" to fill and treated the whole
-image as finished context: it just cleaned it up (MAE vs input ≈ 11, saturation unchanged).
-Adding the red border alone only made it remove the border. The infill template options below fix
-that; with `template=quadrant` the LoRA renders the outlined raw quadrant as detailed pixel art
-matching the isometric context (whitebox → dense pixel-art isometric buildings).
+image as finished context: it just cleaned it up (MAE vs input 10.8–11.6, saturation unchanged).
+Adding the red border alone (whole-tile `template=full`) only made it remove the border and still
+copy the content. The `template=quadrant` infill template below fixes the "barely changes" failure
+and produces coherent isometric pixel art, but it does **not** yet reach image2's density/colour:
+see "Verified result" at the end for the measured gap and the base-vs-LoRA comparison.
 
 ## Templates (`render.py --template`)
 
@@ -124,27 +125,57 @@ python -m modal secret create r2-globe --force \
   it provides the pixel-art style/linework context, not a geographic match. For seam-perfect tiles
   the isometric app instead grows the map outward from already-generated (aligned) quadrants
   (`generation/infill_template.py`, `generation/automatic_generation.py`).
-- `proxyinput` is a flat 2D map: the LoRA renders it as a dense pixel-art neighbourhood with
-  warm, varied roof colours, streets and trees (closest to the image2 palette, but little real
-  building height). `whitebox` carries axonometric building geometry, so the LoRA renders
-  detailed isometric buildings with facades, green parks and the river/bridges still in place
-  (kept in the whitebox's muted gray palette).
+- `proxyinput` is a flat 2D map: the LoRA renders it as pixel-art street blocks with warm roof
+  colours, but with little building height and colours muted compared with the context tiles.
+  `whitebox` carries axonometric building geometry, so the LoRA renders isometric buildings with
+  facades, green parks and the river/bridges still in place, kept in a grey palette.
+- The context tiles' building scale does not match the z15 raw tiles (they show much smaller,
+  denser buildings), so the LoRA cannot transfer image2's density from context: it borrows the
+  linework/colour style and applies it to the larger raw-tile buildings. The base (no-LoRA) model
+  instead ignores the raw tile and invents a dense miniature city that visually resembles image2
+  more, but is not a rendering of this tile.
 
 ## Verified result (workflow run 2, commit `adf926a`)
 
 CI run 2 (`qwenrender newyork · quadrant · 40 steps · run 2`, run id `20261225-144106-newyork`,
-R2 `s3://globe/qwenrender/newyork/20261225-144106-newyork/`, artifact
-`qwenrender-newyork-quadrant-2`) succeeded with `template=quadrant`, `quadrant=3` (BR),
-`steps=40`, `seed=42`, LoRA `checkpoint-435` weight 1.0, infill prompt. Center tile z15/9650/12315;
-all 4 context isometric tiles found; `render_s=93.2`. The rendered quadrant is no longer a copy of
-the raw tile:
+R2 `s3://globe/qwenrender/newyork/20261225-144106-newyork/` = 15 objects: 14 PNG + `report.json`,
+artifact `qwenrender-newyork-quadrant-2`, 22.1 MB) finished `success` on commit `adf926a` with
+`template=quadrant`, `quadrant=3` (BR), `steps=40`, `seed=42`, LoRA `checkpoint-435` weight 1.0,
+infill prompt. Center tile z15/9650/12315; all 4 context isometric tiles found; `render_s=93.2`.
 
-| input | `changed_frac_vs_raw_tile` | `mae_vs_raw_tile` | `mae_vs_base_quadrant` | `lora_quadrant` edge_str / colors_q4 |
-|---|---|---|---|---|
-| proxyinput | 48.4 % | 16.20 | 48.14 | 21.81 / 530 |
-| whitebox | 52.0 % | 26.79 | 39.88 | 20.83 / 688 |
+Metrics on the 512² rendered quadrant (lapvar = variance of the 4-neighbour Laplacian on grayscale;
+"context" = the isometric reference quadrant; colour counts use the report's 4-bit-per-channel
+`colors_q4`):
 
-Compare run 1 (unbordered whole image, no context): LoRA changed only 34.5 % / 29.4 % of pixels
-(MAE vs input 11.1 / 11.2, saturation basically unchanged), which is why the LoRA looked like it
-"barely rendered anything". With the training template it restyles half the outlined quadrant
-into detailed pixel art and the red border is fully removed (`red_frac` 0.0156 → 0).
+| input | changed vs raw tile | MAE vs raw tile | MAE vs base quadrant | gray corr vs raw tile | lapvar raw / lora / context | mean sat raw / lora / context | colors_q4 raw / lora / context |
+|---|---|---|---|---|---|---|---|
+| proxyinput | 48.4 % | 16.20 | 48.14 | 0.894 | 9802 / 6810 / 8111 | 0.240 / 0.210 / 0.298 | 523 / 530 / 725 |
+| whitebox | 52.0 % | 26.79 | 39.88 | 0.609 | 6103 / 5935 / 8111 | 0.238 / 0.247 / 0.298 | 554 / 688 / 725 |
+
+Earlier runs, for comparison:
+
+- Run 1 (`20261225-135630-newyork`, `template=raw`: whole stitched input, no red border, no
+  context): the LoRA changed only 33.7 % (proxyinput, MAE vs input 10.8) / 30.7 % (whitebox,
+  MAE 11.58) of pixels; saturation barely moved (0.307 vs 0.327; 0.220 vs 0.228) — a clean-up copy
+  of the input, which is the "barely rendered anything" symptom.
+- Run `20261225-141804-newyork` (`template=full`: whole tile outlined in red + convert prompt):
+  the LoRA removed the red border (`red_frac` 0) but still mostly copied the input — 34.5 % /
+  29.4 % changed, MAE vs input 11.11 / 11.21, saturation still ~unchanged.
+- Run 2 (`template=quadrant`): border removed (`red_frac` 0.0156 → 0) and the LoRA restyles about
+  half of the outlined quadrant. It **follows the raw tile's geometry** (gray correlation 0.609
+  whitebox, 0.894 proxyinput) — the base model shows no such following (correlation ≈ 0.01–0.04).
+
+Honest verdict on "detailed render like image2": the quadrant template fixes the copy-only failure
+and gives coherent pixel art, but the LoRA-rendered quadrant is still **less detailed and less
+colourful than the context tiles / image2** — lapvar and mean saturation sit below the raw tile
+and well below context (8111 / 0.298), and colors_q4 stays near the raw tile. Visually: proxyinput
+→ coloured roof blocks with little building height; whitebox → grey isometric buildings plus
+parks/river. The base model (no LoRA) on the same template paints a denser, more colourful
+miniature city (whitebox base-quadrant mean sat 0.336) that looks closer to image2, but it ignores
+the whitebox/proxyinput geometry (corr ≈ 0.01), so it is not a rendering of this tile.
+
+What is still needed for image2-level output: a scale-consistent, aligned context (neighbour tiles
+from the same generated grid, as in the isometric repo's iterative growth — not R2's misaligned
+isometric layer); a raw input carrying both geometry and colour (e.g. a colourised whitebox); or
+more LoRA tuning (weight/steps/checkpoint) / the isometric repo's newer Nano Banana template +
+render_256 + whitebox pipeline. None of these is implemented in this repo yet.
