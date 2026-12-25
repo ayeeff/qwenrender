@@ -300,17 +300,13 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
         for y in ys:
             for x in xs:
                 n += 1
-                best_q, best_ctx = 3, -1
-                for q in (3, 2, 1, 0):
-                    ox = x - (1 if q in (1, 3) else 0)
-                    oy = y - (1 if q in (2, 3) else 0)
-                    ctx_cells = [(ox, oy), (ox + 1, oy), (ox, oy + 1), (ox + 1, oy + 1)]
-                    cnt = sum(1 for i, c in enumerate(ctx_cells) if i != q and c in gen_tiles)
-                    if cnt > best_ctx:
-                        best_q, best_ctx = q, cnt
-                q = best_q
-                ox = x - (1 if q in (1, 3) else 0)
-                oy = y - (1 if q in (2, 3) else 0)
+                # Raw tile always goes in the bottom-right quadrant: context = left, top-left, top
+                # (already generated in row-major order). Missing quadrants only occur on the outer
+                # top/left block edge and fall back to the R2 isometric layer, never on an inner side.
+                q = 3
+                ox, oy = x - 1, y - 1
+                ctx_cells = ((ox, oy), (ox + 1, oy), (ox, oy + 1), (ox + 1, oy + 1))
+                best_ctx = sum(1 for i, c in enumerate(ctx_cells) if i != q and c in gen_tiles)
                 template = Image.new("RGB", (2 * TILE, 2 * TILE), (24, 24, 24))
                 for i, (qx, qy) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
                     c = (ox + qx, oy + qy)

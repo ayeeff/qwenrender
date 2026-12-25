@@ -56,9 +56,10 @@ Optional "Perfect Corruption" on the raw region (all templates): `--desat`, `--n
 `--grid 9` (workflow input `grid=9`) renders an N×N block of z<zoom> tiles around the centre
 tile — 81 cells for 9×9 — for **both** proxyinput and whitebox, in place of the 15 single-tile
 comparison files. Cells are grown row-major from the centre block. For each cell the raw tile is
-pasted into whichever template quadrant leaves the most already-generated neighbours as context
-(mostly 3; the outer edge / seed cell falls back to the R2 isometric layer for the missing
-quadrants), outlined in red, and the generated quadrant is cropped as that cell's final tile.
+pasted into the bottom-right template quadrant, so the context quadrants are its already-generated
+left, top-left and top neighbours (missing quadrants occur only on the outer top/left block edge —
+never on an inner side — and fall back to the R2 isometric layer there); it is outlined in red and
+the generated quadrant is cropped as that cell's final tile.
 Because each new tile's context is the aligned final pixels of its neighbours, the block is
 internally seamless — unlike the single-tile template, whose context quadrants are a different
 scene.
@@ -68,8 +69,11 @@ Outputs (R2 + volume; the overviews/compare are also returned to `out/<run_id>/`
 (1024²), `<kind>__grid9x9_raw_overview.png` (raw tiles, 1024²), `grid9x9_compare.png`
 (2×2: raw vs rendered, both inputs) and `report.json` (`grid_cells[kind]`: `seam_boundary_diff`,
 `interior_adjacent_diff`, `seam_ratio`, `real_ctx_counts`, `quadrants_used`, timings).
-Base (no-LoRA) rendering is skipped in grid mode. At 40 steps a 9×9 × 2 inputs runs ~20 min on
-one H100.
+Base (no-LoRA) rendering is skipped in grid mode. Timings measured on one H100: 40 steps ≈
+7.5 s/cell (~22 min for 9×9 × 2 inputs); 4 steps ≈ 2.0 s/cell → fixed cost per cell (VLM
+prompt+vision encode, VAE encode/decode) ≈ 1.45 s plus ≈ 0.15 s per denoising step. The
+isometric app config uses 14 steps for the omni models (`app_config.json`), ≈ 3.6 s/cell
+(~10 min for the full grid).
 
 ## What is in here
 
