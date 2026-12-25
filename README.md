@@ -54,44 +54,40 @@ Optional "Perfect Corruption" on the raw region (all templates): `--desat`, `--n
 ## Grid mode (`--grid N`, e.g. 9 = 9×9 cells, both inputs)
 
 `--grid 9` (workflow input `grid=9`) renders an N×N block of z<zoom> tiles around the centre
-tile — 81 cells for 9×9 — for **both** proxyinput and whitebox, in place of the 15 single-tile
-comparison files. Cells are grown row-major from the centre block. For each cell the raw tile is
-pasted into the bottom-right template quadrant, so the context quadrants are its already-generated
-left, top-left and top neighbours (missing quadrants occur only on the outer top/left block edge —
-never on an inner side — and fall back to the R2 isometric layer there); it is outlined in red and
-the generated quadrant is cropped as that cell's final tile.
-Because each new tile's context is the aligned final pixels of its neighbours, the block is
-internally seamless — unlike the single-tile template, whose context quadrants are a different
-scene.
+tile — 81 cells (4608×4608 px) for 9×9 — for **both** proxyinput and whitebox, in place of the 15
+single-tile comparison files. It uses the recipe that actually reproduces the image2 look: the
+**base Qwen-Image-2.1 (no LoRA)** on the full-template convert task — a 1024×1024 raw window
+outlined in red is converted with the prompt `Convert the input image to <isometric nyc pixel art>`
+(the LoRA/quadrant-template infill approach of runs 3–4 barely restyled the images and is not used
+for grids).
+
+How a grid is built: the raw 9×9 block (4608², tiles fetched from R2) is covered by 1024² windows
+sliding with stride 768 (overlap 256, feather 128; 6×6 = 36 windows per input for 9×9). Each window
+is converted at the requested `steps` and the outputs are feather-blended into one canvas. Detail
+stays at the z15 pixel scale (1 window px = 1 raw px) and window seams measured 1.10–1.15× the
+interior adjacent-pixel difference in the 3×3 smoke test.
 
 Outputs (R2 + volume; the overviews/compare are also returned to `out/<run_id>/` and the artifact):
 `<kind>__grid9x9.png` (4608×4608 full res; R2/volume only), `<kind>__grid9x9_overview.png`
 (1024²), `<kind>__grid9x9_raw_overview.png` (raw tiles, 1024²), `grid9x9_compare.png`
-(2×2: raw vs rendered, both inputs) and `report.json` (`grid_cells[kind]`: `seam_boundary_diff`,
-`interior_adjacent_diff`, `seam_ratio`, `real_ctx_counts`, `quadrants_used`, timings).
-Base (no-LoRA) rendering is skipped in grid mode. Timings measured on one H100: 40 steps ≈
-7.5 s/cell (~22 min for 9×9 × 2 inputs); 4 steps ≈ 2.0 s/cell → fixed cost per cell (VLM
-prompt+vision encode, VAE encode/decode) ≈ 1.45 s plus ≈ 0.15 s per denoising step. The
-isometric app config uses 14 steps for the omni models (`app_config.json`), ≈ 3.6 s/cell
-(~10 min for the full grid).
+(2×2: raw vs rendered, both inputs) and `report.json` (`model`, `grid_windows`, `grid_cells[kind]`:
+`windows`, `time_s`, `seam_boundary_diff`, `interior_adjacent_diff`, `seam_ratio`, `red_frac`).
 
-### Grid results (9×9, both inputs)
+Timing on one H100: base convert at 14 steps ≈ 3 s per 1024² window; a 9×9 grid (36 windows × 2
+inputs) plus raw fetch and blending ≈ 6–8 min. Probes behind the recipe (`out/probe_full14`):
+base full-template convert at 14 steps changed ~86 % of pixels with mean saturation 0.38
+(proxyinput) / 0.32 (whitebox), vs 0.21 / 0.25 for the LoRA quadrant render; base + quadrant
+template + convert prompt instead painted a noisy quadrant unrelated to the raw tile (geometry
+correlation 0.14), so the full red-outlined template is required.
 
-| run | commit | steps | run_id | render_s | s/cell | proxy seam ratio | whitebox seam ratio |
-|---|---|---|---|---|---|---|---|
-| 3 | `7e00402` | 40 | `20261225-190304-newyork` | 1324.5 | 7.5 | 1.237 | 1.496 |
-| 4 | `68a35b3` | 14 | `20261225-192935-newyork` | 600.5 | 3.0 | 1.114 | 1.266 |
+### Earlier grid runs (superseded)
 
-`seam ratio` = mean adjacent-pixel diff across the 16 cell boundaries / mean adjacent-pixel diff
-inside cells (1.0 = no seam). R2 `s3://globe/qwenrender/newyork/<run_id>/` = 8 objects: full
-4608×4608 maps (40–42 MB), 1024² overviews, raw overviews, `grid9x9_compare.png`, `report.json`.
-Run 3 chose the template quadrant by max generated neighbours, which put iso context on the right
-side of column 0 and produced a visible seam there (col0/col1 vertical diff 37.6 proxy / 44.4
-whitebox vs interior 15.4/15.8); run 4 always infills the BR quadrant, moving iso fallback to the
-outer top/left edge (col0/col1 diff 10.9 / 12.5). Residual whitebox row seams are inherited from
-the raw whitebox PMTiles: for column x=9650, y=12311..12319 the raw tile boundary diffs alternate
-50.2 / 8.5 / 52.9 / 18.7 / 56.9 / 23.2 / 59.7 / 23.2 against an interior row diff of 22.2
-(proxyinput raw: 20.6–32.9 against 20.9).
+Runs 3 and 4 used the LoRA + quadrant infill template (aligned neighbours) — the AI restyle was
+too weak (overviews look almost identical to raw), so they were replaced. Kept in R2: run 3
+`20261225-190304-newyork` (40 steps, 1324.5 s), run 4 `20261225-192935-newyork` (14 steps,
+600.5 s). Residual whitebox row seams in those runs come from the raw whitebox PMTiles: for column
+x=9650, y=12311..12319 the raw tile boundary diffs alternate 50.2 / 8.5 / 52.9 / 18.7 / 56.9 /
+23.2 / 59.7 / 23.2 against an interior row diff of 22.2.
 
 ## What is in here
 
