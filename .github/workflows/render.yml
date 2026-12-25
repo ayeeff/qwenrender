@@ -1,20 +1,36 @@
 name: qwenrender
 
-run-name: qwenrender ${{ inputs.city }} · ${{ inputs.steps }} steps · run ${{ github.run_number }}
+run-name: qwenrender ${{ inputs.city }} · ${{ inputs.template }} · ${{ inputs.steps }} steps · run ${{ github.run_number }}
 
 on:
   workflow_dispatch:
     inputs:
       city:
-        description: "City slug (R2 keys data/<city>-2d/<city>-{proxyinput,whitebox}.pmtiles)"
+        description: "City slug (R2 keys data/<city>-2d/<city>-{proxyinput,whitebox,isometric}.pmtiles)"
         type: string
         default: newyork
+      template:
+        description: "quadrant = 3 pixel-art context quadrants (R2 isometric layer) + 1 raw quadrant outlined red; full = whole raw tile outlined red; raw = no border (legacy)"
+        type: choice
+        options:
+          - quadrant
+          - full
+          - raw
+        default: quadrant
+      quadrant:
+        description: "Infill quadrant for template=quadrant: 0=TL, 1=TR, 2=BL, 3=BR"
+        type: string
+        default: "3"
+      context_key:
+        description: "R2 key of the pixel-art context archive (empty = data/<city>-2d/<city>-isometric.pmtiles)"
+        type: string
+        default: ""
       lat:
-        description: "Center latitude of the 3x3 z15 tile block"
+        description: "Center latitude of the z15 tile"
         type: string
         default: "40.754004"
       lon:
-        description: "Center longitude of the 3x3 z15 tile block"
+        description: "Center longitude of the z15 tile"
         type: string
         default: "-73.9709473"
       zoom:
@@ -22,7 +38,7 @@ on:
         type: string
         default: "15"
       radius:
-        description: "Tile block radius (1 = 3x3 = 1536px stitched, resized to 1024px)"
+        description: "Tile block radius for template full/raw (1 = 3x3 = 1536px stitched, resized to 1024px)"
         type: string
         default: "1"
       seed:
@@ -42,9 +58,25 @@ on:
         type: string
         default: "1.0"
       prompt:
-        description: "Override prompt (empty = training prompt)"
+        description: "Override prompt (empty = infill prompt for quadrant, 'Convert the input image to <isometric nyc pixel art>' for full/raw)"
         type: string
         default: ""
+      border_width:
+        description: "Red outline width in px around the raw region"
+        type: string
+        default: "2"
+      desat:
+        description: "Perfect Corruption: desaturation 0..1 applied to raw region (0 = off)"
+        type: string
+        default: "0.0"
+      noise:
+        description: "Perfect Corruption: multiplicative grain 0..1 applied to raw region (0 = off)"
+        type: string
+        default: "0.0"
+      gamma_crush:
+        description: "Perfect Corruption: gamma crush 0..1 applied to raw region (0 = off)"
+        type: string
+        default: "0.0"
       include_base:
         description: "Also render the base model without LoRA"
         type: boolean
@@ -95,6 +127,9 @@ jobs:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
           CITY: ${{ inputs.city }}
+          TEMPLATE: ${{ inputs.template }}
+          QUADRANT: ${{ inputs.quadrant }}
+          CONTEXT_KEY: ${{ inputs.context_key }}
           LAT: ${{ inputs.lat }}
           LON: ${{ inputs.lon }}
           ZOOM: ${{ inputs.zoom }}
@@ -104,6 +139,10 @@ jobs:
           LORA_CHECKPOINT: ${{ inputs.lora_checkpoint }}
           LORA_WEIGHT: ${{ inputs.lora_weight }}
           PROMPT_INPUT: ${{ inputs.prompt }}
+          BORDER_WIDTH: ${{ inputs.border_width }}
+          DESAT: ${{ inputs.desat }}
+          NOISE: ${{ inputs.noise }}
+          GAMMA_CRUSH: ${{ inputs.gamma_crush }}
           INCLUDE_BASE: ${{ inputs.include_base }}
           UPLOAD_R2: ${{ inputs.upload_r2 }}
         run: |
@@ -114,17 +153,22 @@ jobs:
           if [ -n "$(printf '%s' "$PROMPT_INPUT" | tr -d '[:space:]')" ]; then
             EXTRA+=(--prompt "$PROMPT_INPUT")
           fi
+          if [ -n "$CONTEXT_KEY" ]; then
+            EXTRA+=(--context-key "$CONTEXT_KEY")
+          fi
           LORA="/out/qwen-image-2.1-omni-v04-r32-1024/${LORA_CHECKPOINT}/pytorch_lora_weights.safetensors"
           python -m modal run render.py \
-            --city "$CITY" --lat "$LAT" --lon "$LON" --zoom "$ZOOM" --radius "$RADIUS" \
+            --city "$CITY" --template "$TEMPLATE" --quadrant "$QUADRANT" \
+            --lat "$LAT" --lon "$LON" --zoom "$ZOOM" --radius "$RADIUS" \
             --seed "$SEED" --steps "$STEPS" --lora-weight "$LORA_WEIGHT" --lora-path "$LORA" \
+            --border-width "$BORDER_WIDTH" --desat "$DESAT" --noise "$NOISE" --gamma-crush "$GAMMA_CRUSH" \
             "${EXTRA[@]}"
 
       - name: Upload render outputs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: qwenrender-${{ inputs.city }}-${{ github.run_number }}
+          name: qwenrender-${{ inputs.city }}-${{ inputs.template }}-${{ github.run_number }}
           path: out/
           if-no-files-found: error
           retention-days: 30

@@ -4,16 +4,41 @@ Two R2 (bucket "globe") PMTiles inputs are compared for the same lat/lon block:
   data/<city>-2d/<city>-proxyinput.pmtiles   flat orthographic z15 basemap
   data/<city>-2d/<city>-whitebox.pmtiles     axonometric iso3d whitebox built from proxyinput
 
+The LoRA (Qwen-Image-2.1, omni_v04 r32/1024) was trained as an *omni infill* editor, mirroring
+src/isometric_nyc/synthetic_data/create_omni_dataset.py in the isometric repo:
+  - 1024x1024 template built from 512x512 quadrants
+  - raw render pixels occupy the region to generate: full tile (20%), quadrant (18%), half (17%),
+    middle strip (15%), strips (10%), rect infill (20%)
+  - the raw region is ALWAYS outlined by a 2px pure-red border (255,0,0)
+  - target = pixel-art "<isometric nyc pixel art>" render; prompt names the outlined section and
+    asks to remove the border (or "Convert the input image to <isometric nyc pixel art>" for the
+    render->generation pairs built by create_v04_csv_flat.py)
+Without the red outline the LoRA treats the whole image as finished context and barely changes it,
+and without pixel-art context it only cleans up the raw pixels instead of rendering detail. So
+render.py builds the same templates the model was trained on:
+
+  template="quadrant" (default, the isometric.nyc recipe):
+      1024x1024 frame = 2x2 block of z<zoom> tiles. One quadrant is the raw input tile (default:
+      bottom-right, --quadrant 0..3 = TL,TR,BL,BR) outlined in red; the other three quadrants are
+      existing pixel-art tiles from R2 data/<city>-2d/<city>-isometric.pmtiles as style/context.
+      The LoRA then renders the outlined quadrant as detailed pixel art matching the context.
+  template="full":
+      1024x1024 stitched raw input + red border around the whole tile (training TYPE_FULL).
+  template="raw":
+      legacy behaviour: the stitched 1024 raw input with no border at all.
+
 For each input the remote H100 function generates a base (no LoRA) image and a LoRA image
-(default LoRA: Qwen-Image-2.1 omni_v04 r32/1024 checkpoint-435 on the "qwen-lora-out" volume),
-writes PNGs + report.json to /out/qwenrender/<run_id>/ on that volume, optionally uploads them
-to R2 under qwenrender/<city>/<run_id>/, and returns the files to this local entrypoint which
-writes them to ./out/<run_id>/.
+(default LoRA: checkpoint-435 on the "qwen-lora-out" volume), writes PNGs + report.json to
+/out/qwenrender/<run_id>/ on that volume, optionally uploads them to R2 under
+qwenrender/<city>/<run_id>/, and returns the files to this local entrypoint which writes them to
+./out/<run_id>/.
 
 Examples:
-    python -m modal run render.py
-    python -m modal run render.py --city newyork --steps 40 --seed 42
-    python -m modal run render.py --no-include-base --no-upload --prompt "Make this an isometric pixel art city block"
+    python -m modal run render.py                                  # quadrant template (default)
+    python -m modal run render.py --template full --no-include-base
+    python -m modal run render.py --template raw --prompt "Convert the input image to <isometric nyc pixel art>"
+    python -m modal run render.py --quadrant 0 --zoom 15 --radius 1 --seed 42
+    python -m modal run render.py --template full --desat 0.5 --noise 1.0 --gamma-crush 1.0
 """
 
 from __future__ import annotations
@@ -34,12 +59,15 @@ MODEL = "Qwen/Qwen-Image-2.1"
 HF_HOME = "/cache/huggingface"
 OUT_VOL = "/out"
 DEFAULT_LORA = "/out/qwen-image-2.1-omni-v04-r32-1024/checkpoint-435/pytorch_lora_weights.safetensors"
-DEFAULT_PROMPT = (
+DEFAULT_PROMPT_INFILL = (
     "Fill in the outlined section with the missing pixels corresponding to the "
     "<isometric nyc pixel art> style, removing the border and exactly following "
     "the shape/style/structure of the surrounding image (if present)."
 )
+DEFAULT_PROMPT_CONVERT = "Convert the input image to <isometric nyc pixel art>"
 KINDS = ("proxyinput", "whitebox")
+TEMPLATES = ("quadrant", "full", "raw")
+QUAD_NAMES = ("TL", "TR", "BL", "BR")
 
 HERE = Path(__file__).parent
 
@@ -75,6 +103,8 @@ image = (
     .add_local_file(str(HERE / "pmtiles_r2.py"), "/root/pmtiles_r2.py")
 )
 
+BORDER_RED = (255, 0, 0)
+
 
 def _r2_client():
     import boto3
@@ -89,6 +119,45 @@ def _r2_client():
     )
 
 
+def _corrupt(img, desat: float, noise: float, gamma_crush: float, seed: int):
+    """Port of isometric_nyc.generation.image_preprocessing.apply_preprocessing (RGB in, RGB out)."""
+    import numpy as np
+    from PIL import Image
+
+    out = img.convert("RGB")
+    if desat > 0:
+        a = np.asarray(out, dtype=np.float32)
+        gray = 0.299 * a[..., 0] + 0.587 * a[..., 1] + 0.114 * a[..., 2]
+        blend = (1.0 - desat) * a + desat * np.stack([gray, gray, gray], axis=2)
+        out = Image.fromarray(blend.astype(np.uint8))
+    if noise > 0:
+        rng = np.random.default_rng(seed)
+        a = np.asarray(out, dtype=np.float32)
+        mult = rng.normal(loc=1.0, scale=noise * 0.15, size=a.shape)
+        out = Image.fromarray(np.clip(a * mult, 0, 255).astype(np.uint8))
+    if gamma_crush > 0:
+        a = np.asarray(out, dtype=np.float32) / 255.0
+        gamma = 1.0 + gamma_crush * 0.8
+        c = np.power(a, gamma)
+        if gamma_crush > 0.5:
+            c = c * (1.0 - (gamma_crush - 0.5) * 0.6)
+        out = Image.fromarray((c * 255).astype(np.uint8))
+    return out
+
+
+def _draw_border(img, width: int, box=None):
+    """Inset red outline like infill_template.TemplateBuilder._draw_border (box=(x0,y0,x1,y1))."""
+    from PIL import ImageDraw
+
+    out = img.copy()
+    draw = ImageDraw.Draw(out)
+    w, h = out.size
+    x0, y0, x1, y1 = box if box else (0, 0, w - 1, h - 1)
+    for i in range(max(0, int(width))):
+        draw.rectangle([x0 + i, y0 + i, x1 - i, y1 - i], outline=BORDER_RED)
+    return out
+
+
 def _img_stats(arr):
     """arr: float32 HxWx3 in 0..255."""
     import numpy as np
@@ -96,11 +165,21 @@ def _img_stats(arr):
     mx = arr.max(axis=2)
     mn = arr.min(axis=2)
     sat = np.where(mx > 0, (mx - mn) / np.maximum(mx, 1e-6), 0.0)
+    red = (arr[..., 0] > 200) & (arr[..., 1] < 70) & (arr[..., 2] < 70)
+    gray = arr.mean(axis=2)
+    gx = np.abs(np.diff(gray, axis=1))
+    gy = np.abs(np.diff(gray, axis=0))
+    q = (arr // 16).astype(np.int32)
+    codes = q[..., 0] * 256 + q[..., 1] * 16 + q[..., 2]
     return {
         "mean_rgb": [round(float(arr[..., i].mean()), 1) for i in range(3)],
         "mean_sat": round(float(sat.mean()), 4),
         "mean_val": round(float(mx.mean() / 255.0), 4),
         "frac_dark": round(float((mx < 40).mean()), 4),
+        "red_frac": round(float(red.mean()), 5),
+        "edge_str": round(float((gx.mean() + gy.mean()) / 2.0), 3),
+        "edge_frac": round(float(((gx > 24).mean() + (gy > 24).mean()) / 2.0), 4),
+        "colors_q4": int(np.unique(codes).size),
     }
 
 
@@ -128,11 +207,21 @@ def render_compare(
     lora_path: str = DEFAULT_LORA,
     lora_weight: float = 1.0,
     bucket: str = "",
+    template: str = "quadrant",
+    quadrant: int = 3,
+    context_key: str = "",
+    border_width: int = 2,
+    desat: float = 0.0,
+    noise: float = 0.0,
+    gamma_crush: float = 0.0,
 ):
     report: dict = {"app": APP_NAME, "run_id": run_id, "city": city, "lat": lat, "lon": lon,
                     "zoom": zoom, "radius": radius, "tile_size": tile_size, "size": size,
                     "seed": seed, "steps": steps, "include_base": bool(include_base),
-                    "lora_path": lora_path, "lora_weight": float(lora_weight)}
+                    "lora_path": lora_path, "lora_weight": float(lora_weight),
+                    "template": template, "quadrant": int(quadrant),
+                    "border_width": int(border_width), "desat": float(desat), "noise": float(noise),
+                    "gamma_crush": float(gamma_crush)}
     files: dict[str, bytes] = {}
     t_start = time.time()
     try:
@@ -142,14 +231,21 @@ def render_compare(
         from diffusers import QwenImage21Pipeline
 
         sys.path.insert(0, "/root")
-        from pmtiles_r2 import R2Pmtiles, stitch_tile_block
+        from pmtiles_r2 import R2Pmtiles, lonlat_to_tile, stitch_tile_block
 
+        if template not in TEMPLATES:
+            raise ValueError(f"template must be one of {TEMPLATES}, got {template!r}")
+        if int(quadrant) not in (0, 1, 2, 3):
+            raise ValueError(f"quadrant must be 0..3 (TL,TR,BL,BR), got {quadrant}")
         if not run_id:
             run_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + f"-{city}"
             report["run_id"] = run_id
         bucket = bucket or os.environ.get("R2_BUCKET", "globe") or "globe"
         report["bucket"] = bucket
-        prompt_text = (prompt or "").strip() or DEFAULT_PROMPT
+        if (prompt or "").strip():
+            prompt_text = prompt.strip()
+        else:
+            prompt_text = DEFAULT_PROMPT_INFILL if template == "quadrant" else DEFAULT_PROMPT_CONVERT
         report["prompt"] = prompt_text
         report["started_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
@@ -158,8 +254,42 @@ def render_compare(
 
         # ---- inputs from R2 PMTiles ------------------------------------------------
         s3 = _r2_client()
-        inputs: dict = {}
+        cx, cy = lonlat_to_tile(lon, lat, zoom)
+        report["center_tile"] = [cx, cy]
+        raw_inputs: dict = {}     # 1024 stitched raw input (display / stats)
+        raw_tiles: dict = {}      # native z<zoom> tile (quadrant template)
+        model_inputs: dict = {}   # what the model actually sees
         report["inputs"] = {}
+
+        # context block for the quadrant template: 2x2 isometric pixel-art tiles, TL/TR/BL/BR
+        ctx_block = None
+        ctx_missing: list = []
+        if template == "quadrant":
+            iso_key = context_key or f"data/{city}-2d/{city}-isometric.pmtiles"
+            report["context_key"] = iso_key
+            t0 = time.time()
+            iso = R2Pmtiles(s3, bucket, iso_key)
+            ctx_block = Image.new("RGB", (1024, 1024), (24, 24, 24))
+            for i, (dx, dy) in enumerate(((-1, -1), (0, -1), (-1, 0), (0, 0))):
+                b = iso.get_tile(zoom, cx + dx, cy + dy)
+                if b is None:
+                    ctx_missing.append([zoom, cx + dx, cy + dy])
+                    continue
+                im = Image.open(io.BytesIO(b)).convert("RGB")
+                if im.size != (512, 512):
+                    im = im.resize((512, 512), Image.LANCZOS)
+                ctx_block.paste(im, ((i % 2) * 512, (i // 2) * 512))
+            report["context"] = {"key": iso_key, "description": iso.metadata().get("description", ""),
+                                 "tiles": [[zoom, cx - 1, cy - 1], [zoom, cx, cy - 1],
+                                           [zoom, cx - 1, cy], [zoom, cx, cy]],
+                                 "missing": ctx_missing, "fetch_s": round(time.time() - t0, 1)}
+            print(f"[qwenrender] context {iso_key} missing={ctx_missing}", flush=True)
+
+        qx0 = (int(quadrant) % 2) * 512
+        qy0 = (int(quadrant) // 2) * 512
+        qbox_border = (qx0, qy0, qx0 + 511, qy0 + 511)   # inclusive box for _draw_border
+        qbox_crop = (qx0, qy0, qx0 + 512, qy0 + 512)     # PIL crop box (right/bottom exclusive)
+
         for kind in KINDS:
             key = f"data/{city}-2d/{city}-{kind}.pmtiles"
             t0 = time.time()
@@ -167,7 +297,31 @@ def render_compare(
             block, info = stitch_tile_block(arc, lat=lat, lon=lon, zoom=zoom, radius=radius,
                                             tile_size=tile_size)
             img = block.resize((size, size), Image.LANCZOS).convert("RGB")
-            inputs[kind] = img
+            raw_inputs[kind] = img
+
+            if template == "quadrant":
+                b = arc.get_tile(zoom, cx, cy)
+                if b is None:
+                    raise RuntimeError(f"{key}: missing tile {zoom}/{cx}/{cy}")
+                tile = Image.open(io.BytesIO(b)).convert("RGB")
+                if tile.size != (512, 512):
+                    tile = tile.resize((512, 512), Image.LANCZOS)
+                raw_tiles[kind] = tile
+                if ctx_block is None:
+                    raise RuntimeError("context block not built")
+                tin = ctx_block.copy()
+                tin.paste(tile, (qx0, qy0))
+                if desat > 0 or noise > 0 or gamma_crush > 0:
+                    tin.paste(_corrupt(tile, desat, noise, gamma_crush, seed), (qx0, qy0))
+                tin = _draw_border(tin, border_width, box=qbox_border)
+            elif template == "full":
+                tin = img
+                if desat > 0 or noise > 0 or gamma_crush > 0:
+                    tin = _corrupt(tin, desat, noise, gamma_crush, seed)
+                tin = _draw_border(tin, border_width)
+            else:
+                tin = img
+            model_inputs[kind] = tin
             meta = arc.metadata()
             report["inputs"][kind] = {
                 "key": key,
@@ -196,11 +350,11 @@ def render_compare(
             ).images[0]
             return out.convert("RGB") if out.mode != "RGB" else out
 
-        outputs: dict = {kind: {"input": inputs[kind]} for kind in KINDS}
+        outputs: dict = {kind: {"input": raw_inputs[kind], "template": model_inputs[kind]} for kind in KINDS}
         if include_base:
             t0 = time.time()
             for kind in KINDS:
-                outputs[kind]["base"] = _gen(inputs[kind])
+                outputs[kind]["base"] = _gen(model_inputs[kind])
                 print(f"[qwenrender] base {kind} done at {time.time() - t0:.1f}s", flush=True)
             report["base_s"] = round(time.time() - t0, 1)
 
@@ -208,45 +362,78 @@ def render_compare(
         pipe.set_adapters(["isometric"], adapter_weights=[float(lora_weight)])
         t0 = time.time()
         for kind in KINDS:
-            outputs[kind]["lora"] = _gen(inputs[kind])
+            outputs[kind]["lora"] = _gen(model_inputs[kind])
             print(f"[qwenrender] lora {kind} done at {time.time() - t0:.1f}s", flush=True)
         report["lora_s"] = round(time.time() - t0, 1)
         torch.cuda.synchronize()
         report["peak_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 1)
 
-        # ---- metrics --------------------------------------------------------------
-        cols = ["input"]
-        if include_base and outputs[KINDS[0]].get("base") is not None:
-            cols += ["base"]
-        cols += ["lora"]
-        report["cols"] = cols
-        report["metrics"] = {}
-        for kind in KINDS:
-            arrs = {name: np.asarray(outputs[kind][name], dtype=np.float32) for name in cols}
-            stat = {name: _img_stats(arrs[name]) for name in cols}
-            for name in cols:
-                if name == "input":
-                    continue
-                diff = np.abs(arrs[name] - arrs["input"])
-                stat[name]["mae_vs_input"] = round(float(diff.mean()), 2)
-                stat[name]["changed_frac_vs_input"] = round(float((diff.max(axis=2) > 16).mean()), 4)
-                if "base" in arrs and name != "base":
-                    stat[name]["mae_vs_base"] = round(float(np.abs(arrs[name] - arrs["base"]).mean()), 2)
-            report["metrics"][kind] = stat
+        # ---- derived crops / metrics ----------------------------------------------
+        if template == "quadrant":
+            for kind in KINDS:
+                outputs[kind]["ref_quadrant"] = ctx_block.crop(qbox_crop)
+                outputs[kind]["lora_quadrant"] = outputs[kind]["lora"].crop(qbox_crop)
+                outputs[kind]["template_quadrant"] = model_inputs[kind].crop(qbox_crop)
+                outputs[kind]["tile"] = raw_tiles[kind]
+            cols = ["tile", "template_quadrant", "ref_quadrant", "lora_quadrant", "lora"]
+            if include_base:
+                cols.append("base")
+            grid_cols = ["context", "tile", "template"] + (["base"] if include_base else []) + ["lora"]
+            report["grid_cols"] = grid_cols
+            report["metrics"] = {}
+            for kind in KINDS:
+                m = {}
+                for name in ("input", "tile", "template", "template_quadrant", "ref_quadrant",
+                             "lora_quadrant", "base", "lora"):
+                    if name == "base" and not include_base:
+                        continue
+                    im = outputs[kind][name]
+                    m[name] = _img_stats(np.asarray(im, dtype=np.float32))
+                arr_raw_tile = np.asarray(raw_tiles[kind], dtype=np.float32)
+                arr_q = np.asarray(outputs[kind]["lora_quadrant"], dtype=np.float32)
+                arr_ref = np.asarray(outputs[kind]["ref_quadrant"], dtype=np.float32)
+                m["lora_quadrant"]["mae_vs_raw_tile"] = round(float(np.abs(arr_q - arr_raw_tile).mean()), 2)
+                m["lora_quadrant"]["changed_frac_vs_raw_tile"] = round(
+                    float((np.abs(arr_q - arr_raw_tile).max(axis=2) > 16).mean()), 4)
+                m["lora_quadrant"]["mae_vs_ref_tile"] = round(float(np.abs(arr_q - arr_ref).mean()), 2)
+                if include_base:
+                    arr_b = np.asarray(outputs[kind]["base"].crop(qbox_crop), dtype=np.float32)
+                    m["lora_quadrant"]["mae_vs_base_quadrant"] = round(float(np.abs(arr_q - arr_b).mean()), 2)
+                report["metrics"][kind] = m
+        else:
+            cols = ["input", "template"]
+            if include_base:
+                cols += ["base"]
+            cols += ["lora"]
+            grid_cols = list(cols)
+            report["grid_cols"] = grid_cols
+            report["metrics"] = {}
+            for kind in KINDS:
+                arrs = {name: np.asarray(outputs[kind][name], dtype=np.float32) for name in cols}
+                stat = {name: _img_stats(arrs[name]) for name in cols}
+                for name in cols:
+                    if name in ("input", "template"):
+                        continue
+                    diff = np.abs(arrs[name] - arrs["input"])
+                    stat[name]["mae_vs_input"] = round(float(diff.mean()), 2)
+                    stat[name]["changed_frac_vs_input"] = round(float((diff.max(axis=2) > 16).mean()), 4)
+                    if include_base and name != "base":
+                        stat[name]["mae_vs_base"] = round(float(np.abs(arrs[name] - arrs["base"]).mean()), 2)
+                report["metrics"][kind] = stat
         lo = np.asarray(outputs[KINDS[1]]["lora"], dtype=np.float32)
         pr = np.asarray(outputs[KINDS[0]]["lora"], dtype=np.float32)
         report["lora_whitebox_vs_proxyinput_mae"] = round(float(np.abs(lo - pr).mean()), 2)
 
         # ---- grid + files ----------------------------------------------------------
         tile, lab = 512, 28
-        sheet = Image.new("RGB", (tile * len(cols), (tile + lab) * len(KINDS)), (24, 24, 24))
+        sheet = Image.new("RGB", (tile * len(grid_cols), (tile + lab) * len(KINDS)), (24, 24, 24))
         draw = ImageDraw.Draw(sheet)
         for r_i, kind in enumerate(KINDS):
             y = r_i * (tile + lab)
-            for c_i, cname in enumerate(cols):
+            for c_i, cname in enumerate(grid_cols):
                 x = c_i * tile
                 draw.text((x + 8, y + 8), f"{kind} | {cname}", fill=(240, 240, 240))
-                im = outputs[kind][cname]
+                im = ctx_block if cname == "context" else outputs[kind][cname]
                 sheet.paste(im.resize((tile, tile), Image.LANCZOS) if im.size != (tile, tile) else im,
                             (x, y + lab))
 
@@ -255,6 +442,10 @@ def render_compare(
                 bio = io.BytesIO()
                 outputs[kind][name].save(bio, format="PNG")
                 files[f"{kind}__{name}.png"] = bio.getvalue()
+        if template == "quadrant":
+            bio = io.BytesIO()
+            ctx_block.save(bio, format="PNG")
+            files["context_block.png"] = bio.getvalue()
         bio = io.BytesIO()
         sheet.save(bio, format="PNG")
         files["grid.png"] = bio.getvalue()
@@ -315,16 +506,26 @@ def main(
     prompt: str = "",
     lora_path: str = "",
     lora_weight: float = 1.0,
+    template: str = "quadrant",
+    quadrant: int = 3,
+    context_key: str = "",
+    border_width: int = 2,
+    desat: float = 0.0,
+    noise: float = 0.0,
+    gamma_crush: float = 0.0,
 ):
     if not run_id:
         run_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + f"-{city}"
     print(f"[qwenrender] launching run {run_id}: city={city} lat={lat} lon={lon} zoom={zoom} "
-          f"radius={radius} steps={steps} seed={seed} include_base={include_base} upload={upload}",
-          flush=True)
+          f"radius={radius} steps={steps} seed={seed} template={template} quadrant={quadrant} "
+          f"border={border_width} desat={desat} noise={noise} gamma_crush={gamma_crush} "
+          f"include_base={include_base} upload={upload}", flush=True)
     res = render_compare.remote(
         run_id=run_id, city=city, lat=lat, lon=lon, zoom=zoom, radius=radius, seed=seed,
         steps=steps, include_base=include_base, upload=upload, prompt=prompt,
-        lora_path=lora_path or DEFAULT_LORA, lora_weight=lora_weight,
+        lora_path=lora_path or DEFAULT_LORA, lora_weight=lora_weight, template=template,
+        quadrant=quadrant, context_key=context_key, border_width=border_width,
+        desat=desat, noise=noise, gamma_crush=gamma_crush,
     )
     files = res.get("files", {}) if isinstance(res, dict) else {}
     report = res.get("report", res) if isinstance(res, dict) else {"error": str(res)}
@@ -335,12 +536,13 @@ def main(
     (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"[qwenrender] wrote {len(files) + 1} files to {out_dir}", flush=True)
     brief = {k: report.get(k) for k in (
-        "status", "error", "run_id", "city", "bucket", "prompt", "lora_path", "lora_weight",
-        "steps", "seed", "pipe_load_s", "base_s", "lora_s", "peak_gb", "volume_dir", "r2_prefix",
+        "status", "error", "run_id", "city", "bucket", "template", "quadrant", "border_width",
+        "desat", "noise", "gamma_crush", "prompt", "lora_path", "lora_weight", "steps", "seed",
+        "center_tile", "pipe_load_s", "base_s", "lora_s", "peak_gb", "volume_dir", "r2_prefix",
         "r2_uploaded", "r2_error", "render_s")}
     print("[qwenrender] summary:", json.dumps(brief)[:2500], flush=True)
     for kind in KINDS:
         m = (report.get("metrics") or {}).get(kind, {})
-        print(f"[qwenrender] {kind} metrics:", json.dumps(m)[:1200], flush=True)
+        print(f"[qwenrender] {kind} metrics:", json.dumps(m)[:2000], flush=True)
     if report.get("status") != "done":
         raise SystemExit(1)
