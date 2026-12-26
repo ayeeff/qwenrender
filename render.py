@@ -119,6 +119,38 @@ def _r2_client():
     )
 
 
+def _landcover_parts(arr):
+    """arr: float32 HxWx3 in 0..255 (raw tiles). Returns (water, park) bool masks.
+
+    Calibrated on the R2 z15 tiles: water is a saturated blue (hue ~203-206, sat ~0.8),
+    parks/forests are green (hue ~86-108, sat ~0.33-0.53); roofs/streets are grey/red/orange/slate.
+    """
+    import numpy as np
+
+    a = arr / 255.0
+    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    mx = a.max(axis=2)
+    mn = a.min(axis=2)
+    df = mx - mn
+    sat = np.where(mx > 0, df / np.maximum(mx, 1e-6), 0.0)
+    hue = np.zeros_like(mx)
+    m = df > 1e-6
+    idx = m & (mx == r)
+    hue[idx] = (60.0 * ((g[idx] - b[idx]) / df[idx])) % 360.0
+    idx = m & (mx == g) & (mx != r)
+    hue[idx] = 60.0 * ((b[idx] - r[idx]) / df[idx]) + 120.0
+    idx = m & (mx == b) & (mx != r) & (mx != g)
+    hue[idx] = 60.0 * ((r[idx] - g[idx]) / df[idx]) + 240.0
+    water = (hue >= 188.0) & (hue <= 225.0) & (sat >= 0.45) & (mx >= 0.30)
+    park = (hue >= 65.0) & (hue <= 160.0) & (sat >= 0.28) & (mx >= 0.25)
+    return water, park
+
+
+def _landcover_mask(arr):
+    w, p = _landcover_parts(arr)
+    return w | p
+
+
 def _corrupt(img, desat: float, noise: float, gamma_crush: float, seed: int):
     """Port of isometric_nyc.generation.image_preprocessing.apply_preprocessing (RGB in, RGB out)."""
     import numpy as np
@@ -184,7 +216,7 @@ def _img_stats(arr):
 
 
 def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, lora_path,
-              lora_weight, border_width, grid_n, t_start, prompt):
+              lora_weight, border_width, grid_n, t_start, prompt, mask_water_parks=False):
     """Render a grid_n x grid_n block of z<zoom> tiles per input kind as detailed image2-style
     isometric pixel art using the base Qwen-Image-2.1 (no LoRA) on the full-template convert
     task: a 1024x1024 raw window outlined in red is converted with "Convert the input image to
@@ -221,8 +253,10 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
     report["include_base"] = False
     report["model"] = "base (no LoRA)"
     report["prompt"] = prompt
+    report["mask_water_parks"] = bool(mask_water_parks)
     report["grid_windows"] = {"win": WIN, "overlap": OVERLAP, "stride": STRIDE, "lp_sigma": LP_SIGMA,
-                              "blend": "hard highpass (voronoi core) + feathered lowpass"}
+                              "blend": "hard highpass (voronoi core) + feathered lowpass",
+                              "mask": "water+parks restored from raw" if mask_water_parks else "none"}
 
     raws: dict = {}
     for kind in KINDS:
@@ -336,6 +370,8 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
         lp_w = np.zeros((W, W, 1), dtype=np.float32)
         n = 0
         total = len(wxs) * len(wys)
+        masked_windows = 0
+        masked_px = 0
         for wy in wys:
             for wx in wxs:
                 n += 1
@@ -346,6 +382,17 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
                     generator=torch.Generator("cuda").manual_seed(seed),
                 ).images[0]
                 out = out.convert("RGB") if out.mode != "RGB" else out
+                if mask_water_parks:
+                    # Masking: water and parks/forests are restored from the raw window so the
+                    # convert pass cannot keep invented buildings/ships/bridges there.
+                    src_arr = np.asarray(crop, dtype=np.float32)
+                    m = _landcover_mask(src_arr)
+                    if m.any():
+                        out_arr = np.asarray(out, dtype=np.float32).copy()
+                        out_arr[m] = src_arr[m]
+                        out = Image.fromarray(out_arr.astype(np.uint8), mode="RGB")
+                        masked_windows += 1
+                        masked_px += int(m.sum())
                 arr_hi = np.asarray(out, dtype=np.float32)
                 arr_lp = np.asarray(out.filter(ImageFilter.GaussianBlur(radius=LP_SIGMA)), dtype=np.float32)
                 arr_hp = arr_hi - arr_lp
@@ -401,6 +448,12 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
             "raw_png": raw_full_name,
             "raw_png_bytes": len(files_all[raw_full_name]),
         }
+        if mask_water_parks:
+            _wm, _pm = _landcover_parts(np.asarray(raw_small, dtype=np.float32))
+            report["grid_cells"][kind]["mask_water_frac"] = round(float(_wm.mean()), 4)
+            report["grid_cells"][kind]["mask_park_frac"] = round(float(_pm.mean()), 4)
+            report["grid_cells"][kind]["masked_windows"] = masked_windows
+            report["grid_cells"][kind]["masked_px_in_windows"] = masked_px
         print(f"[qwenrender] grid {kind} done in {report['grid_cells'][kind]['time_s']}s "
               f"seam={seam_b} vs interior={inner_b} ratio={seam_r} red={red:.6f} bytes={len(files_all[full_name])}", flush=True)
 
@@ -452,6 +505,7 @@ def render_compare(
     noise: float = 0.0,
     gamma_crush: float = 0.0,
     grid: int = 0,
+    mask_water_parks: bool = False,
 ):
     report: dict = {"app": APP_NAME, "run_id": run_id, "city": city, "lat": lat, "lon": lon,
                     "zoom": zoom, "radius": radius, "tile_size": tile_size, "size": size,
@@ -503,7 +557,8 @@ def render_compare(
                 s3=s3, bucket=bucket, report=report, cx=cx, cy=cy, zoom=zoom, city=city,
                 iso_key=iso_key, steps=steps, seed=seed, lora_path=lora_path,
                 lora_weight=lora_weight, border_width=border_width, grid_n=grid_n,
-                t_start=t_start, prompt=(prompt.strip() or DEFAULT_PROMPT_CONVERT))
+                t_start=t_start, prompt=(prompt.strip() or DEFAULT_PROMPT_CONVERT),
+                mask_water_parks=bool(mask_water_parks))
             prefix = f"qwenrender/{city}/{run_id}"
             if upload:
                 uploaded = []
@@ -791,6 +846,7 @@ def main(
     noise: float = 0.0,
     gamma_crush: float = 0.0,
     grid: int = 0,
+    mask_water_parks: bool = False,
 ):
     if not prompt:
         prompt = os.environ.get("QWEN_PROMPT", "")
@@ -799,13 +855,14 @@ def main(
     print(f"[qwenrender] launching run {run_id}: city={city} lat={lat} lon={lon} zoom={zoom} "
           f"radius={radius} steps={steps} seed={seed} template={template} quadrant={quadrant} "
           f"border={border_width} desat={desat} noise={noise} gamma_crush={gamma_crush} "
-          f"grid={grid} include_base={include_base} upload={upload}", flush=True)
+          f"grid={grid} include_base={include_base} upload={upload} mask={mask_water_parks}", flush=True)
     res = render_compare.remote(
         run_id=run_id, city=city, lat=lat, lon=lon, zoom=zoom, radius=radius, seed=seed,
         steps=steps, include_base=include_base, upload=upload, prompt=prompt,
         lora_path=lora_path or DEFAULT_LORA, lora_weight=lora_weight, template=template,
         quadrant=quadrant, context_key=context_key, border_width=border_width,
         desat=desat, noise=noise, gamma_crush=gamma_crush, grid=grid,
+        mask_water_parks=mask_water_parks,
     )
     files = res.get("files", {}) if isinstance(res, dict) else {}
     report = res.get("report", res) if isinstance(res, dict) else {"error": str(res)}

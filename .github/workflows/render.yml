@@ -89,6 +89,10 @@ on:
         description: "Upload outputs to R2 globe/qwenrender/<city>/<run_id>/"
         type: boolean
         default: true
+      mask_water_parks:
+        description: "Grid mode: after each window convert, restore water and parks/forests pixels from the raw window (prevents invented buildings/ships/bridges on water or parks)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -150,11 +154,13 @@ jobs:
           GRID: ${{ inputs.grid }}
           INCLUDE_BASE: ${{ inputs.include_base }}
           UPLOAD_R2: ${{ inputs.upload_r2 }}
+          MASK_WATER_PARKS: ${{ inputs.mask_water_parks }}
         run: |
           set -euo pipefail
           EXTRA=()
           case "$INCLUDE_BASE" in true|True|1) EXTRA+=(--include-base) ;; *) EXTRA+=(--no-include-base) ;; esac
           case "$UPLOAD_R2" in true|True|1) EXTRA+=(--upload) ;; *) EXTRA+=(--no-upload) ;; esac
+          case "$MASK_WATER_PARKS" in true|True|1) EXTRA+=(--mask-water-parks) ;; *) EXTRA+=(--no-mask-water-parks) ;; esac
           if [ -n "$(printf '%s' "$PROMPT_INPUT" | tr -d '[:space:]')" ]; then
             EXTRA+=(--prompt "$PROMPT_INPUT")
           fi
