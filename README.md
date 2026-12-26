@@ -72,6 +72,30 @@ ghosted buildings, and then a pure hard stitch, which exposed tone blocks; run 7
 version.) `report.json` records `seam_ratio` on the 512 px tile grid and `window_seam_ratio`
 across the window cores.
 
+**Water/park mask (`--mask-water-parks`, workflow input `mask_water_parks`, runs 9–10).** The base
+convert pass invents ships, piers, bridges and buildings over water/parks (run 7: 8.3 % of raw water
+pixels and 15.1 % of raw park pixels are non-water/non-green on proxyinput, 6.5 % / 12.7 % on
+whitebox). With `--mask-water-parks`, after each window convert the water and park/forest pixels
+(mask from the raw window: water hue 188–225°, sat ≥ 0.45; park hue 65–160°, sat ≥ 0.28) are
+restored from the raw window before the multi-band stitch. Experiments on the same 9×9 block:
+
+| run | change | proxy water inv / park inv | whitebox water inv / park inv | water IoU / park IoU (px, wb) |
+|---|---|---|---|---|
+| 8 | stricter prompt only | 4.6 % / 13.8 % | 6.1 % / 15.7 % | 0.624 / 0.321 |
+| 9 | mask, base prompt | 0.2 % / 0.2 % | 0.1 % / 0.2 % | 0.771 / 0.547 |
+| 10 | stricter prompt + mask | 0.2 % / 0.3 % | 0.1 % / 0.4 % | 0.670 / 0.391 |
+
+(run 7 baseline: water inv 8.3 % / 6.5 %, park inv 15.1 % / 12.7 %, water IoU 0.735 / 0.721, park
+IoU 0.508 / 0.479.) The stricter prompt (run 8) is not a reliable fix: it lowers proxyinput water
+invasion but erases real bridges, shifts shorelines/parks (IoU down), cuts fine detail (edge
+fraction 0.232 → 0.180 on whitebox) and makes whitebox park invasion slightly worse. Masking
+alone (run 9) is the best of the three: invasion ≈ 0 on both inputs and layout fidelity (IoU) is
+higher than the baseline, while land pixels stay identical to run 7. Trade-off: masked water/parks
+revert to the raw look (proxyinput: flat blue with raw bridge/route lines; whitebox: flat blue with
+the raw tile-seam bands) instead of the model's pixel-art water/boats/trees. Strict prompt + mask
+(run 10) adds nothing because the mask already zeroes invasion, and the prompt's layout drift
+remains (bridges disappear, water IoU 0.670 / 0.716).
+
 Outputs (R2 + volume; also returned to `out/<run_id>/` and the artifact):
 `<kind>__grid9x9.png` (rendered 4608×4608 full res), `<kind>__grid9x9_raw.png` (the original
 source: raw z15 tiles stitched 9×9, 4608×4608, byte-for-byte the model input before windowing),
