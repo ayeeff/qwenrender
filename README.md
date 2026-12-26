@@ -63,11 +63,14 @@ for grids).
 
 How a grid is built: the raw 9×9 block (4608², tiles fetched from R2) is covered by 1024² windows
 sliding with stride 768 (overlap 256; 6×6 = 36 windows per input for 9×9). Each window is converted
-at the requested `steps`; the overlapping windows are then **hard-stitched with a Voronoi core
-partition** (every canvas pixel comes from exactly one window, no cross-fade). An earlier feather
-blend of the 256 px overlaps ghosted two independent generations on top of each other (faint
-double buildings), so blending was removed. `report.json` records `seam_ratio` on the 512 px tile
-grid and `window_seam_ratio` across the Voronoi window cores.
+at the requested `steps` and the windows are combined with a **multi-band stitch**: high
+frequencies (building edges) come from exactly one window via a Voronoi core partition (no
+ghosted/faint double buildings), while low frequencies (overall tone, water colour) are
+feather-blended across the overlaps (Gaussian lowpass σ=24 px), so independent window generations
+do not show up as rectangular tone blocks. (`--grid` earlier used a plain feather blend, which
+ghosted buildings, and then a pure hard stitch, which exposed tone blocks; run 7 is the multi-band
+version.) `report.json` records `seam_ratio` on the 512 px tile grid and `window_seam_ratio`
+across the window cores.
 
 Outputs (R2 + volume; the overviews/compare are also returned to `out/<run_id>/` and the artifact):
 `<kind>__grid9x9.png` (4608×4608 full res; R2/volume only), `<kind>__grid9x9_overview.png`

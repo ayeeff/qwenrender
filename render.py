@@ -198,7 +198,7 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
 
     import numpy as np
     import torch
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFilter
     from diffusers import QwenImage21Pipeline
 
     sys.path.insert(0, "/root")
@@ -209,6 +209,7 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
     OVERLAP = 256
     FEATHER = OVERLAP // 2
     STRIDE = WIN - OVERLAP
+    LP_SIGMA = 24
     half = grid_n // 2
     xs = list(range(cx - half, cx + half + 1))
     ys = list(range(cy - half, cy + half + 1))
@@ -220,7 +221,8 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
     report["include_base"] = False
     report["model"] = "base (no LoRA)"
     report["prompt"] = prompt
-    report["grid_windows"] = {"win": WIN, "overlap": OVERLAP, "stride": STRIDE, "blend": "none (voronoi core)"}
+    report["grid_windows"] = {"win": WIN, "overlap": OVERLAP, "stride": STRIDE, "lp_sigma": LP_SIGMA,
+                              "blend": "hard highpass (voronoi core) + feathered lowpass"}
 
     raws: dict = {}
     for kind in KINDS:
@@ -276,6 +278,14 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
         im.save(bio, format="PNG")
         return bio.getvalue()
 
+    def ramp_weight(pos):
+        w = np.ones(WIN, dtype=np.float32)
+        if pos > 0:
+            w[:FEATHER] *= np.linspace(0.0, 1.0, FEATHER, dtype=np.float32)
+        if pos + WIN < W:
+            w[-FEATHER:] *= np.linspace(1.0, 0.0, FEATHER, dtype=np.float32)
+        return w
+
     def core_bounds(pos_list, total, win):
         centers = [p + win / 2.0 for p in pos_list]
         bounds = []
@@ -318,7 +328,12 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
         for j, y in enumerate(ys):
             for i, x in enumerate(xs):
                 raw_big.paste(raws[kind][(x, y)], (i * TILE, j * TILE))
-        tiles_out: dict = {}
+        # Multi-band stitch: high frequencies (building edges) are taken from exactly ONE
+        # window's Voronoi core -> no ghosted buildings; low frequencies (overall tone / water
+        # colour) are feather-blended across the overlaps -> no rectangular tone blocks.
+        hp_canvas = np.zeros((W, W, 3), dtype=np.float32)
+        lp_sum = np.zeros((W, W, 3), dtype=np.float32)
+        lp_w = np.zeros((W, W, 1), dtype=np.float32)
         n = 0
         total = len(wxs) * len(wys)
         for wy in wys:
@@ -331,17 +346,19 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
                     generator=torch.Generator("cuda").manual_seed(seed),
                 ).images[0]
                 out = out.convert("RGB") if out.mode != "RGB" else out
-                tiles_out[(wx, wy)] = np.asarray(out, dtype=np.uint8).copy()
+                arr_hi = np.asarray(out, dtype=np.float32)
+                arr_lp = np.asarray(out.filter(ImageFilter.GaussianBlur(radius=LP_SIGMA)), dtype=np.float32)
+                arr_hp = arr_hi - arr_lp
+                x0, x1 = x_bounds[wxs.index(wx)]
+                y0, y1 = y_bounds[wys.index(wy)]
+                hp_canvas[y0:y1, x0:x1] = arr_hp[y0 - wy:y1 - wy, x0 - wx:x1 - wx]
+                wgt = (ramp_weight(wy)[:, None] * ramp_weight(wx)[None, :])[:, :, None]
+                lp_sum[wy:wy + WIN, wx:wx + WIN] += arr_lp * wgt
+                lp_w[wy:wy + WIN, wx:wx + WIN] += wgt
                 if n % len(wxs) == 0 or n == total:
                     print(f"[qwenrender] grid {kind} window {n}/{total} at ({wx},{wy}) elapsed={time.time() - t_kind:.0f}s", flush=True)
-        # hard Voronoi stitch: every canvas pixel comes from exactly one window (its core),
-        # no cross-fade of different generations -> no ghosted/faint double buildings.
-        merged = np.zeros((W, W, 3), dtype=np.uint8)
-        for (wx, wy), tarr in tiles_out.items():
-            x0, x1 = x_bounds[wxs.index(wx)]
-            y0, y1 = y_bounds[wys.index(wy)]
-            merged[y0:y1, x0:x1] = tarr[y0 - wy:y1 - wy, x0 - wx:x1 - wx]
-        del tiles_out
+        merged = np.clip(hp_canvas + lp_sum / np.maximum(lp_w, 1e-6), 0, 255).astype(np.uint8)
+        del hp_canvas, lp_sum, lp_w
         big = Image.fromarray(merged, mode="RGB")
         arr = merged.astype(np.float32)
         red = float(((arr[..., 0] > 200) & (arr[..., 1] < 70) & (arr[..., 2] < 70)).mean())
