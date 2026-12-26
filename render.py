@@ -376,11 +376,14 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
         full_name = f"{kind}__grid{grid_n}x{grid_n}.png"
         ov_name = f"{kind}__grid{grid_n}x{grid_n}_overview.png"
         raw_name = f"{kind}__grid{grid_n}x{grid_n}_raw_overview.png"
+        raw_full_name = f"{kind}__grid{grid_n}x{grid_n}_raw.png"
         files_all[full_name] = png(big)
         files_all[ov_name] = png(big_small)
         files_all[raw_name] = png(raw_small)
+        files_all[raw_full_name] = png(raw_big)
         files_small[ov_name] = files_all[ov_name]
         files_small[raw_name] = files_all[raw_name]
+        files_small[raw_full_name] = files_all[raw_full_name]
         report["grid_cells"][kind] = {
             "windows": total,
             "time_s": round(time.time() - t_kind, 1),
@@ -395,6 +398,8 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
             "full_px": [W, W],
             "overview": ov_name,
             "raw_overview": raw_name,
+            "raw_png": raw_full_name,
+            "raw_png_bytes": len(files_all[raw_full_name]),
         }
         print(f"[qwenrender] grid {kind} done in {report['grid_cells'][kind]['time_s']}s "
               f"seam={seam_b} vs interior={inner_b} ratio={seam_r} red={red:.6f} bytes={len(files_all[full_name])}", flush=True)
@@ -405,7 +410,8 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
     for r_i, kind in enumerate(KINDS):
         for c_i, suffix in enumerate(("raw_overview", "overview")):
             name = f"{kind}__grid{grid_n}x{grid_n}_{suffix}.png"
-            dr.text((c_i * ov + 8, r_i * (ov + 28) + 6), f"{kind} | {suffix.replace('_', ' ')}", fill=(240, 240, 240))
+            label = f"{kind} | original source (raw)" if suffix == "raw_overview" else f"{kind} | render"
+            dr.text((c_i * ov + 8, r_i * (ov + 28) + 6), label, fill=(240, 240, 240))
             sheet.paste(Image.open(io.BytesIO(files_small[name])), (c_i * ov, r_i * (ov + 28) + 28))
     cmp_name = f"grid{grid_n}x{grid_n}_compare.png"
     files_small[cmp_name] = png(sheet)

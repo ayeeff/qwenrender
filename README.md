@@ -72,11 +72,14 @@ ghosted buildings, and then a pure hard stitch, which exposed tone blocks; run 7
 version.) `report.json` records `seam_ratio` on the 512 px tile grid and `window_seam_ratio`
 across the window cores.
 
-Outputs (R2 + volume; the overviews/compare are also returned to `out/<run_id>/` and the artifact):
-`<kind>__grid9x9.png` (4608×4608 full res; R2/volume only), `<kind>__grid9x9_overview.png`
-(1024²), `<kind>__grid9x9_raw_overview.png` (raw tiles, 1024²), `grid9x9_compare.png`
-(2×2: raw vs rendered, both inputs) and `report.json` (`model`, `grid_windows`, `grid_cells[kind]`:
-`windows`, `time_s`, `seam_boundary_diff`, `interior_adjacent_diff`, `seam_ratio`, `red_frac`).
+Outputs (R2 + volume; also returned to `out/<run_id>/` and the artifact):
+`<kind>__grid9x9.png` (rendered 4608×4608 full res), `<kind>__grid9x9_raw.png` (the original
+source: raw z15 tiles stitched 9×9, 4608×4608, byte-for-byte the model input before windowing),
+`<kind>__grid9x9_overview.png` (render, 1024²), `<kind>__grid9x9_raw_overview.png` (source,
+1024²), `grid9x9_compare.png` (2×2 contact sheet: original source vs render, both inputs) and
+`report.json` (`model`, `grid_windows`, `grid_cells[kind]`: `windows`, `time_s`,
+`seam_boundary_diff`, `interior_adjacent_diff`, `seam_ratio`, `window_seam_ratio`, `red_frac`,
+`raw_png`, `raw_png_bytes`).
 
 Timing on one H100: base convert at 14 steps ≈ 3 s per 1024² window; a 9×9 grid (36 windows × 2
 inputs) plus raw fetch and blending ≈ 6–8 min. Probes behind the recipe (`out/probe_full14`):
