@@ -188,8 +188,9 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
     """Render a grid_n x grid_n block of z<zoom> tiles per input kind as detailed image2-style
     isometric pixel art using the base Qwen-Image-2.1 (no LoRA) on the full-template convert
     task: a 1024x1024 raw window outlined in red is converted with "Convert the input image to
-    <isometric nyc pixel art>". Windows of 1024 raw px slide with overlap and are feather-blended
-    into one large canvas, so the grid stays aligned to the raw tiles (probe: base full-template
+    <isometric nyc pixel art>". Windows of 1024 raw px slide with overlap; each pixel is taken
+    from exactly one window's core (hard Voronoi stitch, no cross-fade ghosting), so the grid
+    stays aligned to the raw tiles (probe: base full-template
     convert at 14 steps gave the detailed colorful isometric city look; the LoRA/quadrant recipe
     barely restyled anything)."""
     import io
@@ -219,7 +220,7 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
     report["include_base"] = False
     report["model"] = "base (no LoRA)"
     report["prompt"] = prompt
-    report["grid_windows"] = {"win": WIN, "overlap": OVERLAP, "stride": STRIDE, "feather": FEATHER}
+    report["grid_windows"] = {"win": WIN, "overlap": OVERLAP, "stride": STRIDE, "blend": "none (voronoi core)"}
 
     raws: dict = {}
     for kind in KINDS:
@@ -275,13 +276,19 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
         im.save(bio, format="PNG")
         return bio.getvalue()
 
-    def ramp_weight(pos):
-        w = np.ones(WIN, dtype=np.float32)
-        if pos > 0:
-            w[:FEATHER] *= np.linspace(0.0, 1.0, FEATHER, dtype=np.float32)
-        if pos + WIN < W:
-            w[-FEATHER:] *= np.linspace(1.0, 0.0, FEATHER, dtype=np.float32)
-        return w
+    def core_bounds(pos_list, total, win):
+        centers = [p + win / 2.0 for p in pos_list]
+        bounds = []
+        for i, p in enumerate(pos_list):
+            lo = 0 if i == 0 else int(round((centers[i - 1] + centers[i]) / 2.0))
+            hi = total if i == len(pos_list) - 1 else int(round((centers[i] + centers[i + 1]) / 2.0))
+            if lo < p or hi > p + win:
+                raise RuntimeError(f"voronoi core [{lo},{hi}) outside window at {p}")
+            bounds.append((lo, hi))
+        return bounds
+
+    x_bounds = core_bounds(wxs, W, WIN)
+    y_bounds = core_bounds(wys, W, WIN)
 
     def seam_metrics(a, n, T=TILE):
         gw = gh = n
@@ -311,8 +318,7 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
         for j, y in enumerate(ys):
             for i, x in enumerate(xs):
                 raw_big.paste(raws[kind][(x, y)], (i * TILE, j * TILE))
-        canvas = np.zeros((W, W, 3), dtype=np.float32)
-        wsum = np.zeros((W, W, 1), dtype=np.float32)
+        tiles_out: dict = {}
         n = 0
         total = len(wxs) * len(wys)
         for wy in wys:
@@ -325,18 +331,29 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
                     generator=torch.Generator("cuda").manual_seed(seed),
                 ).images[0]
                 out = out.convert("RGB") if out.mode != "RGB" else out
-                arr = np.asarray(out, dtype=np.float32)
-                wgt = (ramp_weight(wy)[:, None] * ramp_weight(wx)[None, :])[:, :, None]
-                canvas[wy:wy + WIN, wx:wx + WIN] += arr * wgt
-                wsum[wy:wy + WIN, wx:wx + WIN] += wgt
+                tiles_out[(wx, wy)] = np.asarray(out, dtype=np.uint8).copy()
                 if n % len(wxs) == 0 or n == total:
                     print(f"[qwenrender] grid {kind} window {n}/{total} at ({wx},{wy}) elapsed={time.time() - t_kind:.0f}s", flush=True)
-        merged = np.clip(canvas / np.maximum(wsum, 1e-6), 0, 255).astype(np.uint8)
+        # hard Voronoi stitch: every canvas pixel comes from exactly one window (its core),
+        # no cross-fade of different generations -> no ghosted/faint double buildings.
+        merged = np.zeros((W, W, 3), dtype=np.uint8)
+        for (wx, wy), tarr in tiles_out.items():
+            x0, x1 = x_bounds[wxs.index(wx)]
+            y0, y1 = y_bounds[wys.index(wy)]
+            merged[y0:y1, x0:x1] = tarr[y0 - wy:y1 - wy, x0 - wx:x1 - wx]
+        del tiles_out
         big = Image.fromarray(merged, mode="RGB")
         arr = merged.astype(np.float32)
         red = float(((arr[..., 0] > 200) & (arr[..., 1] < 70) & (arr[..., 2] < 70)).mean())
         seam_b, inner_b, seam_r = seam_metrics(arr, grid_n)
-        del arr, canvas, wsum, merged
+        wb_diffs = []
+        for (xb0, xb1) in x_bounds[:-1]:
+            wb_diffs.append(float(np.abs(arr[:, xb1] - arr[:, xb1 - 1]).mean()))
+        for (yb0, yb1) in y_bounds[:-1]:
+            wb_diffs.append(float(np.abs(arr[yb1] - arr[yb1 - 1]).mean()))
+        win_seam = round(float(np.mean(wb_diffs)), 2) if wb_diffs else 0.0
+        win_ratio = round(win_seam / max(inner_b, 1e-6), 3)
+        del arr, merged
         big_small = big.resize((1024, 1024), Image.LANCZOS)
         raw_small = raw_big.resize((1024, 1024), Image.LANCZOS)
         full_name = f"{kind}__grid{grid_n}x{grid_n}.png"
@@ -353,6 +370,8 @@ def _run_grid(*, s3, bucket, report, cx, cy, zoom, city, iso_key, steps, seed, l
             "seam_boundary_diff": seam_b,
             "interior_adjacent_diff": inner_b,
             "seam_ratio": seam_r,
+            "window_seam_diff": win_seam,
+            "window_seam_ratio": win_ratio,
             "red_frac": round(red, 6),
             "full_png": full_name,
             "full_png_bytes": len(files_all[full_name]),

@@ -62,10 +62,12 @@ outlined in red is converted with the prompt `Convert the input image to <isomet
 for grids).
 
 How a grid is built: the raw 9×9 block (4608², tiles fetched from R2) is covered by 1024² windows
-sliding with stride 768 (overlap 256, feather 128; 6×6 = 36 windows per input for 9×9). Each window
-is converted at the requested `steps` and the outputs are feather-blended into one canvas. Detail
-stays at the z15 pixel scale (1 window px = 1 raw px) and window seams measured 1.10–1.15× the
-interior adjacent-pixel difference in the 3×3 smoke test.
+sliding with stride 768 (overlap 256; 6×6 = 36 windows per input for 9×9). Each window is converted
+at the requested `steps`; the overlapping windows are then **hard-stitched with a Voronoi core
+partition** (every canvas pixel comes from exactly one window, no cross-fade). An earlier feather
+blend of the 256 px overlaps ghosted two independent generations on top of each other (faint
+double buildings), so blending was removed. `report.json` records `seam_ratio` on the 512 px tile
+grid and `window_seam_ratio` across the Voronoi window cores.
 
 Outputs (R2 + volume; the overviews/compare are also returned to `out/<run_id>/` and the artifact):
 `<kind>__grid9x9.png` (4608×4608 full res; R2/volume only), `<kind>__grid9x9_overview.png`
